@@ -66,7 +66,7 @@ parse_args() {
 
 check_tools() {
   local t
-  for t in tar socat pv find sort xargs sha256sum awk; do
+  for t in tar socat pv find sort xargs sha256sum awk realpath readlink; do
     command -v "$t" >/dev/null || die "missing tool: $t"
   done
   [[ $COMPRESS == none ]] || command -v zstd >/dev/null || die "missing tool: zstd"
@@ -93,6 +93,22 @@ check_shutdown() {
   state=$(LC_ALL=C "$bin" "$ROOT/pgdata" | sed -n 's/^Database cluster state: *//p') ||
     die "pg_controldata failed on $ROOT/pgdata"
   [[ $state == "shut down" ]] || die "cluster state is '$state', expected 'shut down'"
+}
+
+# tar stores symlinks as links, so data on another volume would be dropped without an error.
+# -m resolves dangling targets too: the WAL or tablespace PVC is not mounted in this pod.
+check_volumes() {
+  local root link
+  local unsupported="separate WAL or tablespace volumes are not supported by this tool"
+  [[ ! -L $ROOT/pgdata/pg_wal ]] || die "$ROOT/pgdata/pg_wal is a symlink: $unsupported"
+  root=$(realpath -e -- "$ROOT") || die "cannot resolve $ROOT"
+  shopt -s nullglob
+  for link in "$ROOT"/pgdata/pg_tblspc/*; do
+    [[ -L $link ]] || continue
+    [[ $(realpath -m -- "$link") == "$root"/* ]] ||
+      die "$link points outside $ROOT ($(readlink -- "$link")): $unsupported"
+  done
+  shopt -u nullglob
 }
 
 # find over ROOT with every exclusion pruned; extra args are the action for kept entries.
@@ -179,6 +195,7 @@ main() {
   trap on_exit EXIT
   check_tools
   check_shutdown
+  check_volumes
   write_manifest >"$OUT/manifest.txt"
   build_lists
   SECONDS=0

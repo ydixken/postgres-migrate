@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Local end-to-end test of send.sh, recv.sh and tunnel.sh with podman, no cluster.
-# Positive run: copy a fake volume into 3 destinations and compare them independently
-# of the tools' own manifests. Negative run: kill one bridge socat mid-stream and
-# require recv.status to report fail.
+# Rejection: send.sh must refuse a symlinked pg_wal or an outside tablespace before listening.
+# Positive: copy a fake volume into 3 destinations, compared independently of the tools' manifests.
+# Negative: kill one bridge socat mid-stream and require recv.status to report fail.
 # Env: PARALLEL (default 3 here), COMPRESS, SMOKE_TIMEOUT (seconds, default 600),
 # SRC_LOCAL_BASE and DST_LOCAL_BASE (config.env defaults) move the published host ports.
 set -euo pipefail
@@ -78,7 +78,7 @@ set -euo pipefail
 cd /src
 mkdir -p pgdata/base/1 pgdata/base/16384 pgdata/global pgdata/pg_wal/archive_status \
   pgdata/pg_tblspc pgdata/pg_replslot/slot1 pgdata/pg_stat_tmp pgdata/pg_notify \
-  pgdata/pg_subtrans pgdata/log "other dir/nested/deeper" lost+found
+  pgdata/pg_subtrans pgdata/log "other dir/nested/deeper" lost+found tblspc/ts1
 echo 16 > pgdata/PG_VERSION
 head -c 200M /dev/urandom > pgdata/base/16384/16400
 head -c 120M /dev/urandom > pgdata/base/16384/16401
@@ -86,6 +86,7 @@ head -c 80M /dev/urandom > pgdata/base/16384/16402
 head -c 50M /dev/urandom > pgdata/pg_wal/000000010000000000000001
 head -c 8192 /dev/urandom > pgdata/global/pg_control
 head -c 1M /dev/urandom > "other dir/nested/deeper/blob with space"
+head -c 1M /dev/urandom > tblspc/ts1/16501
 : > pgdata/base/1/empty
 echo state > pgdata/pg_replslot/slot1/state
 echo stat > pgdata/pg_stat_tmp/global.stat
@@ -95,8 +96,9 @@ echo opts > pgdata/postmaster.opts
 : > pgdata/standby.signal
 echo junk > lost+found/junk
 ln -s ../pg_wal pgdata/base/wal-link
-ln -s /var/lib/postgresql/tablespaces/ts1 pgdata/pg_tblspc/16500
-chown -R 26:26 pgdata
+# Relative, so it resolves inside the volume and check_volumes must accept it.
+ln -s ../../tblspc/ts1 pgdata/pg_tblspc/16500
+chown -R 26:26 pgdata tblspc
 chown 1234:5678 "other dir/nested/deeper/blob with space"
 chmod 0700 pgdata pgdata/base/16384
 chmod 0750 pgdata/global
@@ -104,6 +106,20 @@ chmod 0711 "other dir/nested"
 chmod 0600 pgdata/base/16384/* pgdata/global/pg_control
 chmod 0644 pgdata/PG_VERSION
 EOF
+}
+
+# send.sh must die in check_volumes before it listens; timeout turns a regression into a failure, not a hang.
+assert_rejected() {
+  local link=$1 target=$2 res
+  # shellcheck disable=SC2016 # expanded inside the container
+  res=$(podman run --rm -e PGCOPY_SKIP_CONTROLDATA=1 -v "$REPO/scripts/pod:/opt/pgcopy:ro" "$IMAGE" bash -c '
+    mkdir -p /r/pgdata/pg_tblspc && echo 16 >/r/pgdata/PG_VERSION && ln -s "$2" "/r/pgdata/$1" || exit
+    timeout 30 bash /opt/pgcopy/send.sh --root /r --parallel 1 --base-port "$3" --out /o 2>/dev/null
+    rc=$?
+    echo "$rc $(cat /o/send.status)"' _ "$link" "$target" "$BASE_PORT") ||
+    die "could not set up the rejection case for pgdata/$link"
+  [[ $res == "1 fail "*"volumes are not supported"* ]] || die "send.sh did not reject pgdata/$link -> $target: $res"
+  log "send.sh rejects pgdata/$link -> $target"
 }
 
 ports() { echo "$1-$(($1 + PARALLEL))"; }
@@ -283,6 +299,8 @@ main() {
   mkdir -p "$STATE_DIR"
   assert_ports_free
   build_image
+  assert_rejected pg_tblspc/16500 /var/lib/postgresql/tablespaces/ts1
+  assert_rejected pg_wal /var/lib/postgresql/wal/pg_wal
   make_source
   positive
   negative
