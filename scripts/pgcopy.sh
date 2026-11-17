@@ -359,9 +359,9 @@ cmd_prune() {
     for d in "$@"; do
       grep -qs " $d " /proc/mounts || { echo "$d is not a mount point" >&2; exit 1; }
       find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf -- {} +
-      if [[ -n $(find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit) ]]; then
-        echo "$d is not empty after prune" >&2; exit 1
-      fi
+      left=$(find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit) ||
+        { echo "cannot list $d after prune" >&2; exit 1; }
+      [[ -z $left ]] || { echo "$d is not empty after prune" >&2; exit 1; }
     done' _ "${DST_DIRS[@]}"
   log "prune done"
 }

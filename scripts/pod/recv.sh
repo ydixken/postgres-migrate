@@ -57,12 +57,25 @@ parse_args() {
 
 # Pruning is a separate explicit operator step; never extract over existing data.
 check_dests() {
-  local d
+  local d entries
   for d in "${DESTS[@]}"; do
     [[ -d $d ]] || die "destination $d is not a directory"
-    [[ -z $(find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit) ]] ||
-      die "destination $d is not empty, prune first"
+    # An unreadable directory lists nothing, so a failed find must not pass as empty.
+    entries=$(find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit) ||
+      die "cannot list destination $d"
+    [[ -z $entries ]] || die "destination $d is not empty, prune first"
   done
+}
+
+# tar exiting 0 only means the data reached the page cache; ok must mean it is on disk.
+sync_dests() {
+  local d
+  # Probe on /dev/null so a real I/O error on a destination is never mistaken for a missing -f.
+  if sync -f /dev/null 2>/dev/null; then
+    for d in "${DESTS[@]}"; do sync -f "$d" || die "sync -f $d failed"; done
+  else
+    sync || die "sync failed"
+  fi
 }
 
 # Runs in its own background subshell; errexit is off so every PIPESTATUS element is seen.
@@ -150,6 +163,7 @@ main() {
   check_dests
   SECONDS=0
   receive_all
+  sync_dests
   local secs=$SECONDS bytes
   write_manifests
   # Payload bytes (sum of regular file sizes), independent of --compress.
