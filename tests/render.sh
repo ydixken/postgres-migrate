@@ -1,13 +1,35 @@
 #!/usr/bin/env bash
-# Self-check of manifest rendering in scripts/pgcopy.sh, no cluster needed: runtime PVC names
-# land in the debug pods in volume order, and a missing or empty one fails before kubectl.
+# Self-checks of scripts/pgcopy.sh against stubs, no cluster needed: runtime PVC names land in
+# the debug pods in volume order, stateful subcommands refuse to guess a kubectl context,
+# assert_offline sees any active CNPG pod, read_status reports a vanished script as fail,
+# assert_tunnel_alive needs both port-forwards, an empty PULL_SECRET renders no imagePullSecrets,
+# and check_longhorn_space counts replica slots by Longhorn's scheduling rule.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-# Preset so config.env neither asks kubectl for a context nor depends on the ghcr default.
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/pgcopy-render.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+# Both contexts start set and the gate checks clear them; DEBUG_IMAGE keeps renders off the ghcr default.
 export SRC_CONTEXT=render-src DST_CONTEXT=render-dst DEBUG_IMAGE=localhost/pgcopy-debug:render
+export STATE_DIR="$TMP/state" KUBECTL_LOG="$TMP/kubectl.calls" TUNNEL_SKIP_PORTFORWARD=0
+# Stubs first on PATH, so no check can reach a real cluster and pod scripts run here see a fake ps.
+export PATH="$TMP/bin:$PATH"
+mkdir "$TMP/bin"
+cat >"$TMP/bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$KUBECTL_LOG"
+[[ $* == "config current-context" ]] || exit 1
+echo stub-ctx
+EOF
+cat >"$TMP/bin/ps" <<'EOF'
+#!/usr/bin/env bash
+eval "$PS_STUB"
+EOF
+chmod +x "$TMP/bin/kubectl" "$TMP/bin/ps"
 # shellcheck source-path=SCRIPTDIR/.. source=scripts/pgcopy.sh
 source "$REPO/scripts/pgcopy.sh"
+OUT="$TMP/out"
+mkdir "$OUT"
 
 fail() {
   printf '[render] FAIL: %s\n' "$*" >&2
@@ -16,15 +38,49 @@ fail() {
 
 claims() { sed -n 's/^ *claimName: //p' <<<"$1" | tr '\n' ' '; }
 
-# expect_fail <error substring> <render_checked args...>; die exits only the subshell.
-expect_fail() {
+# expect_die <error substring> <command...>; die exits only the subshell.
+expect_die() {
   local want=$1 err
   shift
-  if err=$(render_checked "$@" 2>&1 >/dev/null); then fail "rendered despite: $*"; fi
+  if err=$("$@" 2>&1 >/dev/null); then fail "no error from: $*"; fi
   [[ $err == *"$want"* ]] || fail "wrong error for '$*': $err"
 }
 
-command -v envsubst >/dev/null || fail "envsubst not found"
+# expect_cli <exit code> <output substring> <kubectl calls, one per line> <subcommand...>
+expect_cli() {
+  local rc=$1 want=$2 calls=$3 out got=0
+  shift 3
+  : >"$KUBECTL_LOG"
+  out=$("$REPO/scripts/pgcopy.sh" "$@" 2>&1) || got=$?
+  [[ $got == "$rc" && $out == *"$want"* ]] || fail "pgcopy.sh $*: exit $got, expected $rc and '$want' in: $out"
+  [[ $(<"$KUBECTL_LOG") == "$calls" ]] || fail "pgcopy.sh $*: kubectl calls: $(<"$KUBECTL_LOG")"
+}
+
+# Plain per-cluster variables, not an associative array: the operator host runs bash 3.2.
+ACTIVE_SRC='' ACTIVE_DST='' HIBERNATED=True LIST_RC=0
+# Shadows the PATH stub for sourced functions; kc always passes --context <ctx> -n <ns> first.
+kubectl() {
+  shift 4
+  case "$*" in
+    "get cluster "*" -o json")
+      jq -n --arg s "$HIBERNATED" '{status: {conditions: [{type: "cnpg.io/hibernation", status: $s, reason: "Hibernated"}]}}' ;;
+    "get pods -l cnpg.io/cluster="*",cnpg.io/podRole=instance -o name") ;;
+    "get pods -l cnpg.io/cluster="*" --field-selector=status.phase!=Succeeded,status.phase!=Failed -o name")
+      if [[ $4 == "cnpg.io/cluster=$SRC_CLUSTER" ]]; then printf '%s' "$ACTIVE_SRC"; else printf '%s' "$ACTIVE_DST"; fi
+      return "$LIST_RC" ;;
+    "exec pgcopy-"*" -- "*) shift 3; "$@" ;;
+    *) echo "unexpected kubectl call: $*" >&2; return 1 ;;
+  esac
+}
+
+# status_is <expected> <ps stub>: read_status of recv.sh while the pod's ps runs the stub.
+status_is() {
+  local out
+  out=$(PS_STUB=$2 read_status dst recv) || fail "read_status failed with ps stub: $2"
+  [[ $out == "$1" ]] || fail "read_status with ps stub '$2' printed '$out', expected '$1'"
+}
+
+for t in envsubst jq; do command -v "$t" >/dev/null || fail "$t not found"; done
 
 out=$(render_checked debug-src.yaml SRC_PRIMARY_PVC=pg-src-2)
 [[ $(claims "$out") == "pg-src-2 " ]] || fail "debug-src.yaml claims: '$(claims "$out")'"
@@ -35,12 +91,147 @@ out=$(render_checked debug-dst.yaml DST_PVC_1=pg-dst-1 DST_PVC_2=pg-dst-2 DST_PV
 [[ $(render_checked debug-dst.yaml DST_PVC_1=pg-dst-1 DST_PVC_2=pg-dst-2 DST_PVC_3=pg-dst-3) == "$out" ]] ||
   fail "debug-dst.yaml renders differently on a second run"
 
-expect_fail "unrendered placeholders: \${SRC_PRIMARY_PVC}" debug-src.yaml
-expect_fail "unrendered placeholders: \${DST_PVC_3}" debug-dst.yaml DST_PVC_1=a DST_PVC_2=b
-expect_fail "bad runtime value 'SRC_PRIMARY_PVC='" debug-src.yaml SRC_PRIMARY_PVC=
+expect_die "unrendered placeholders: \${SRC_PRIMARY_PVC}" render_checked debug-src.yaml
+expect_die "unrendered placeholders: \${DST_PVC_3}" render_checked debug-dst.yaml DST_PVC_1=a DST_PVC_2=b
+expect_die "bad runtime value 'SRC_PRIMARY_PVC='" render_checked debug-src.yaml SRC_PRIMARY_PVC=
 
 for f in namespaces.yaml cluster-src.yaml cluster-dst.yaml datagen-job.yaml; do
   (render_checked "$f" >/dev/null) || fail "$f did not render cleanly"
 done
+
+gate="changes cluster state: set both SRC_CONTEXT and DST_CONTEXT"
+# shellcheck disable=SC2086 # each entry is a subcommand and its arguments
+for cmd in create datagen 'hibernate both' 'resume src' pull-secret debug-up 'prune --yes' copy debug-down verify; do
+  SRC_CONTEXT='' DST_CONTEXT='' expect_cli 1 "$gate" "" $cmd
+done
+SRC_CONTEXT='' expect_cli 1 "$gate" "" prune --yes
+DST_CONTEXT='' expect_cli 1 "$gate" "" prune --yes
+# With both contexts set the gate passes, and prune's own --yes guard answers before kubectl.
+expect_cli 1 "prune deletes all target data; rerun with --yes" "" prune
+# Read-only subcommands still fall back to the current context.
+SRC_CONTEXT='' DST_CONTEXT='' expect_cli 2 "src=stub-ctx/$SRC_NS dst=stub-ctx/$DST_NS" \
+  $'config current-context\nconfig current-context' snapshot-facts
+
+out=$(assert_offline "before copy" 2>&1) || fail "assert_offline refused two offline clusters: $out"
+ACTIVE_DST=$'pod/pg-dst-1-join-x7k2p\npod/pg-dst-2'
+expect_die "before copy: $DST_CLUSTER has active pods: pod/pg-dst-1-join-x7k2p pod/pg-dst-2" assert_offline "before copy"
+ACTIVE_DST=''
+ACTIVE_SRC=pod/pg-src-1
+expect_die "before copy: $SRC_CLUSTER has active pods: pod/pg-src-1" assert_offline "before copy"
+ACTIVE_SRC=''
+LIST_RC=1
+expect_die "after copy: cannot list the pods of $SRC_CLUSTER" assert_offline "after copy"
+LIST_RC=0 HIBERNATED=False
+expect_die "before copy: $SRC_CLUSTER is not hibernated" assert_offline "before copy"
+
+# A present status file wins without asking ps.
+echo 'ok 5 2' >"$OUT/recv.status"
+status_is 'ok 5 2' 'exit 1'
+rm "$OUT/recv.status"
+status_is '' 'echo "S bash /opt/pgcopy/recv.sh --dest /dst/1"'
+status_is 'fail recv.sh is not running and wrote no status' \
+  'printf "Z bash /opt/pgcopy/recv.sh\nS bash /opt/pgcopy/send.sh\n"'
+# A status written between the file check and ps is not mistaken for a crash.
+status_is 'ok 7 1' "echo 'ok 7 1' >'$OUT/recv.status'"
+rm "$OUT/recv.status"
+if PS_STUB='exit 1' read_status dst recv >/dev/null 2>&1; then fail "read_status passed although ps failed"; fi
+
+# assert_tunnel_alive parses the real `tunnel.sh status`, whose ps -p <pid> runs the stub with the pid in $2.
+SEND_STATUS='' RECV_STATUS='' # fail_copy prints both
+mkdir -p "$STATE_DIR"
+echo 101 >"$STATE_DIR/pf-src.pid"
+echo 102 >"$STATE_DIR/pf-dst.pid"
+echo 103 >"$STATE_DIR/bridge-0.pid"
+echo 104 >"$STATE_DIR/bridge-1.pid"
+# shellcheck disable=SC2016 # the ps stub expands $2
+pf_up='[[ $2 == 10[124] ]] && echo "kubectl port-forward pod/pgcopy"'
+pf_dead="a kubectl port-forward of the tunnel exited during the copy"
+# Bridges must not count either way: exited bridge-0 finished its stream, running bridge-1 has not.
+out=$(PS_STUB=$pf_up assert_tunnel_alive 2>&1) || fail "assert_tunnel_alive refused two running port-forwards: $out"
+# shellcheck disable=SC2016 # the ps stub expands $2
+PS_STUB='[[ $2 == 101 ]] && echo "kubectl port-forward pod/pgcopy-src"' expect_die "$pf_dead" assert_tunnel_alive
+# Nothing recorded, e.g. another STATE_DIR than tunnel.sh up used, is no proof of a live tunnel.
+rm "$STATE_DIR"/*.pid
+PS_STUB=$pf_up expect_die "$pf_dead" assert_tunnel_alive
+
+# render_debug <PULL_SECRET> <manifest> <runtime values...>: a debug pod as debug-up renders it.
+render_debug() {
+  local doc
+  doc=$(PULL_SECRET=$1 render_checked "${@:2}") || fail "$2 did not render with PULL_SECRET='$1'"
+  [[ $doc == *"image: $DEBUG_IMAGE"* ]] || fail "$2 rendered without the debug container"
+  printf '%s\n' "$doc"
+}
+
+# The debug image is public: no pull secret by default, and a configured one still lands in both pods.
+# shellcheck disable=SC2086 # each entry is a manifest and its runtime values
+for m in "debug-src.yaml SRC_PRIMARY_PVC=pg-src-2" "debug-dst.yaml DST_PVC_1=a DST_PVC_2=b DST_PVC_3=c"; do
+  doc=$(render_debug '' $m)
+  [[ $doc != *imagePullSecrets* ]] || fail "${m%% *} renders imagePullSecrets although PULL_SECRET is empty"
+  doc=$(render_debug ghcr-pull $m)
+  [[ $(grep -A1 'imagePullSecrets:' <<<"$doc") == *ghcr-pull* ]] || fail "${m%% *} lacks imagePullSecrets ghcr-pull"
+done
+PULL_SECRET='' expect_cli 0 skipped "" pull-secret
+PULL_SECRET=ghcr-pull GHCR_USER='' expect_cli 1 "set GHCR_USER" "" pull-secret
+
+# From here on kubectl serves only the Longhorn reads of check_longhorn_space lh-ctx.
+kubectl() {
+  case "$*" in
+    "--context lh-ctx get storageclass $STORAGE_CLASS -o json")
+      jq -n --arg p "$LH_PROVISIONER" --arg r "$LH_REPLICAS" '{provisioner: $p, parameters: {numberOfReplicas: $r}}' ;;
+    "--context lh-ctx -n longhorn-system get settings.longhorn.io -o json") printf '%s\n' "$LH_SETTINGS" ;;
+    "--context lh-ctx -n longhorn-system get nodes.longhorn.io -o json") printf '%s\n' "$LH_NODES" ;;
+    *) echo "kubectl stub: unexpected call: $*" >&2; return 1 ;;
+  esac
+}
+
+# lh_nodes <rows>: nodes.longhorn.io with one disk per [name, node schedulable, disk schedulable,
+# storageMaximum, storageReserved, storageScheduled, storageAvailable] row, sizes in GiB.
+lh_nodes() {
+  jq -c 'def gib: . * 1073741824;
+    def cond($ok): [{type: "Ready", status: "True"},
+      {type: "Schedulable", status: (if $ok then "True" else "False" end)}];
+    {items: map(. as [$name, $node, $disk, $max, $res, $sch, $av] | {
+      metadata: {name: $name},
+      spec: {allowScheduling: $node, disks: {disk0: {allowScheduling: $disk, storageReserved: ($res | gib)}}},
+      status: {conditions: cond($node), diskStatus: {disk0: {conditions: cond($disk),
+        storageMaximum: ($max | gib), storageScheduled: ($sch | gib), storageAvailable: ($av | gib)}}}})}' <<<"$1"
+}
+
+# longhorn_is <exit code> <yes|no|any: WARN> <nodes>: check_longhorn_space output lands in LH_OUT.
+# A stub miss also exits 1, so it must never pass for the expected failure.
+longhorn_is() {
+  local rc=0 warned=no
+  LH_OUT=$(LH_NODES=$3 check_longhorn_space lh-ctx 2>&1) || rc=$?
+  [[ $LH_OUT != *WARN* ]] || warned=yes
+  [[ $LH_OUT != *"kubectl stub:"* && $rc == "$1" && ($2 == any || $warned == "$2") ]] ||
+    fail "check_longhorn_space: exit $rc, WARN $warned, expected exit $1, WARN $2: $LH_OUT"
+}
+
+# Fixtures are sized for 80Gi replicas, 150% over-provisioning and a 25% minimal-available floor;
+# each disk takes min((max - reserved) * 1.5 - scheduled, available - max / 4) / 80 replicas.
+PVC_SIZE=80Gi LH_PROVISIONER=driver.longhorn.io LH_REPLICAS=1
+# An unrelated setting comes first, so a lookup that ignores the setting name fails.
+LH_SETTINGS=$(jq -c -n '{items: [{metadata: {name: "replica-soft-anti-affinity"}, value: "false"},
+  {metadata: {name: "storage-over-provisioning-percentage"}, value: "150"},
+  {metadata: {name: "storage-minimal-available-percentage"}, value: "25"}]}')
+# All 6 volumes fit only by concentrating on lh-1, and only through over-provisioning (480 GiB), so
+# instances elsewhere run remote: WARN. lh-2 is under the floor, lh-3 and lh-4 refuse scheduling.
+longhorn_is 0 yes "$(lh_nodes '[["lh-1", true, true, 1000, 0, 1020, 1000], ["lh-2", true, true, 1000, 0, 0, 300],
+  ["lh-3", false, true, 1000, 0, 0, 1000], ["lh-4", true, false, 1000, 0, 0, 1000]]')"
+slots6='(^|[^0-9])6([^0-9]|$)'
+[[ $(grep lh-1 <<<"$LH_OUT") =~ $slots6 ]] || fail "no slot count 6 printed for lh-1: $LH_OUT"
+# 2 + 2 + 2: every node keeps one source and one target instance's replica, all node-local.
+longhorn_is 0 no "$(lh_nodes '[["lh-1", true, true, 1000, 0, 1340, 1000], ["lh-2", true, true, 1000, 0, 1340, 1000],
+  ["lh-3", true, true, 1000, 0, 1340, 1000]]')"
+# Per disk 4 + 4 + 2 = 10 replicas, 5 volumes of 2. Each shortcut tips it to 6 volumes: pooling the
+# headroom (12.7), ignoring storageReserved (lh-3), the floor (lh-4) or scheduling (lh-5, lh-6).
+LH_REPLICAS=2
+short=$(lh_nodes '[["lh-1", true, true, 1000, 0, 1108, 1000], ["lh-2", true, true, 1000, 0, 1108, 1000],
+  ["lh-3", true, true, 1000, 100, 1118, 1000], ["lh-4", true, true, 1000, 0, 0, 300],
+  ["lh-5", false, true, 1000, 0, 0, 1000], ["lh-6", true, false, 1000, 0, 0, 1000]]')
+longhorn_is 1 any "$short"
+LH_PROVISIONER=rancher.io/local-path
+longhorn_is 0 any "$short"
+[[ $LH_OUT == *skipped* ]] || fail "check_longhorn_space did not say it skips a non-Longhorn StorageClass: $LH_OUT"
 
 echo "[render] PASS"
