@@ -1,0 +1,40 @@
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pgbench-datagen
+  namespace: ${SRC_NS}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: pgbench
+          image: ${PG_IMAGE}
+          command:
+            - pgbench
+            - -i
+            - -I
+            - dtGvp
+            - -s
+            - "${PGBENCH_SCALE}"
+          env:
+            # The CNPG app secret is named <cluster>-app.
+            - name: PGHOST
+              value: ${SRC_CLUSTER}-rw
+            - name: PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: ${SRC_CLUSTER}-app
+                  key: dbname
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: ${SRC_CLUSTER}-app
+                  key: username
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ${SRC_CLUSTER}-app
+                  key: password

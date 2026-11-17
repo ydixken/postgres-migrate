@@ -1,0 +1,44 @@
+---
+# DST_PVC_1..3 are set by pgcopy.sh from the PG_DATA PVCs at runtime.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pgcopy-dst
+  namespace: ${DST_NS}
+  labels:
+    app.kubernetes.io/name: pgcopy
+spec:
+  restartPolicy: Never
+  # sleep as PID 1 ignores SIGTERM; do not wait the default 30s on delete.
+  terminationGracePeriodSeconds: 1
+  imagePullSecrets:
+    - name: ${PULL_SECRET}
+  containers:
+    - name: pgcopy
+      image: ${DEBUG_IMAGE}
+      command: ["sleep", "infinity"]
+      securityContext:
+        runAsUser: 0
+      volumeMounts:
+        - name: dst1
+          mountPath: /dst/1
+        - name: dst2
+          mountPath: /dst/2
+        - name: dst3
+          mountPath: /dst/3
+        - name: scripts
+          mountPath: /opt/pgcopy
+          readOnly: true
+  volumes:
+    - name: dst1
+      persistentVolumeClaim:
+        claimName: ${DST_PVC_1}
+    - name: dst2
+      persistentVolumeClaim:
+        claimName: ${DST_PVC_2}
+    - name: dst3
+      persistentVolumeClaim:
+        claimName: ${DST_PVC_3}
+    - name: scripts
+      configMap:
+        name: pgcopy-scripts

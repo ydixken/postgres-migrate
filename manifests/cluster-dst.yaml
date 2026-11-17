@@ -1,0 +1,22 @@
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: ${DST_CLUSTER}
+  namespace: ${DST_NS}
+spec:
+  instances: 3
+  imageName: ${PG_IMAGE}
+  storage:
+    size: ${PVC_SIZE}
+    storageClass: ${STORAGE_CLASS}
+  bootstrap:
+    initdb:
+      database: app
+      owner: app
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      memory: 2Gi
