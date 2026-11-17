@@ -31,7 +31,6 @@ EOF
 }
 
 validate_config() {
-  : "${SRC_CONTEXT:?SRC_CONTEXT is empty}" "${DST_CONTEXT:?DST_CONTEXT is empty}"
   [[ $PARALLEL =~ ^[1-9][0-9]*$ ]] || die "PARALLEL must be a positive integer"
   [[ $COMPRESS == none || $COMPRESS == zstd ]] || die "COMPRESS must be none or zstd"
   [[ $VERIFY == size || $VERIFY == sha256 ]] || die "VERIFY must be size or sha256"
@@ -613,6 +612,20 @@ main() {
   local cmd=${1:-}
   [[ -n $cmd ]] || usage
   shift
+  case $cmd in
+    preflight | snapshot-facts | check-shutdown)
+      # Read-only, so the current context is an acceptable fallback here and only here.
+      SRC_CONTEXT=${SRC_CONTEXT:-$(kubectl config current-context 2>/dev/null || true)}
+      DST_CONTEXT=${DST_CONTEXT:-$(kubectl config current-context 2>/dev/null || true)}
+      ;;
+  esac
+  log "src=${SRC_CONTEXT:-<unset>}/$SRC_NS dst=${DST_CONTEXT:-<unset>}/$DST_NS"
+  case $cmd in
+    create | datagen | hibernate | resume | pull-secret | debug-up | prune | copy | debug-down | verify)
+      [[ -n $SRC_CONTEXT && -n $DST_CONTEXT ]] ||
+        die "$cmd changes cluster state: set both SRC_CONTEXT and DST_CONTEXT, there is no current-context fallback"
+      ;;
+  esac
   validate_config
   mkdir -p "$STATE_DIR"
   case $cmd in
