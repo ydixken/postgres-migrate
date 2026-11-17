@@ -6,5 +6,5 @@ FROM ${PG_IMAGE}
 USER 0
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends pv socat zstd tar coreutils findutils \
+ && apt-get install -y --no-install-recommends pv socat zstd tar coreutils findutils procps \
  && rm -rf /var/lib/apt/lists/*
