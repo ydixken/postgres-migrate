@@ -1,0 +1,637 @@
+#!/usr/bin/env bash
+# Operator CLI: offline copy of a CNPG source primary PVC into all data PVCs
+# of a hibernated target CNPG cluster. Run without arguments for usage.
+# shellcheck disable=SC2016 # single-quoted scripts run inside pods via bash -c
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+CONFIG="$SCRIPT_DIR/config.env"
+# shellcheck source-path=SCRIPTDIR source=config.env
+source "$CONFIG"
+
+MANIFESTS="$ROOT/manifests"
+OUT=/tmp/pgcopy
+DST_DIRS=(/dst/1 /dst/2 /dst/3)
+WAIT_TIMEOUT=${WAIT_TIMEOUT:-1800}
+DATAGEN_TIMEOUT=${DATAGEN_TIMEOUT:-21600}
+COPY_TIMEOUT=${COPY_TIMEOUT:-21600}
+
+log() { printf '[pgcopy] %s\n' "$*" >&2; }
+die() { printf '[pgcopy] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat >&2 <<'EOF'
+usage: pgcopy.sh <subcommand>
+  preflight | create | datagen | snapshot-facts <src|dst>
+  hibernate <src|dst|both> | resume <src|dst|both> | pull-secret
+  debug-up | check-shutdown | prune --yes | copy | debug-down | verify
+EOF
+  exit 2
+}
+
+validate_config() {
+  : "${SRC_CONTEXT:?SRC_CONTEXT is empty}" "${DST_CONTEXT:?DST_CONTEXT is empty}"
+  [[ $PARALLEL =~ ^[1-9][0-9]*$ ]] || die "PARALLEL must be a positive integer"
+  [[ $COMPRESS == none || $COMPRESS == zstd ]] || die "COMPRESS must be none or zstd"
+  [[ $VERIFY == size || $VERIFY == sha256 ]] || die "VERIFY must be size or sha256"
+  if [[ $SRC_CONTEXT == "$DST_CONTEXT" && $SRC_NS == "$DST_NS" && $SRC_CLUSTER == "$DST_CLUSTER" ]]; then
+    die "source and target are the same cluster"
+  fi
+}
+
+# kc <src|dst> kubectl-args...: every call carries an explicit context and namespace.
+kc() {
+  local side=$1; shift
+  case $side in
+    src) kubectl --context "$SRC_CONTEXT" -n "$SRC_NS" "$@" ;;
+    dst) kubectl --context "$DST_CONTEXT" -n "$DST_NS" "$@" ;;
+    *) die "side must be src or dst, got '$side'" ;;
+  esac
+}
+
+cluster_of() { if [[ $1 == src ]]; then echo "$SRC_CLUSTER"; else echo "$DST_CLUSTER"; fi; }
+pod_of() { echo "pgcopy-$1"; }
+
+sides_of() {
+  case ${1:-} in
+    src | dst) echo "$1" ;;
+    both) echo "src dst" ;;
+    *) usage ;;
+  esac
+}
+
+# render <manifest> [NAME=value...]: envsubst is restricted to config.env names plus the
+# given runtime names, so any other `$` in a manifest survives.
+render() {
+  local file=$1 kv names
+  shift
+  names=$(sed -n 's/^export \([A-Z_][A-Z0-9_]*\)=.*/${\1}/p' "$CONFIG")
+  for kv in "$@"; do names+=" \${${kv%%=*}}"; done
+  env "$@" envsubst "$names" <"$MANIFESTS/$file"
+}
+
+# render_checked <manifest> NAME=value...: an empty runtime value or a ${...} left over
+# fails before anything reaches the API server.
+render_checked() {
+  local kv out
+  for kv in "${@:2}"; do
+    [[ $kv =~ ^[A-Z_][A-Z0-9_]*=[^[:space:]]+$ ]] || die "$1: bad runtime value '$kv'"
+  done
+  out=$(render "$@") || die "$1: rendering failed"
+  [[ $out != *'${'* ]] || die "$1: unrendered placeholders: $(grep -o '\${[^}]*}' <<<"$out" | sort -u | tr '\n' ' ')"
+  printf '%s\n' "$out"
+}
+
+# wait_until <timeout-s> <interval-s> <description> <command...>
+wait_until() {
+  local timeout=$1 interval=$2 desc=$3
+  shift 3
+  local deadline=$((SECONDS + timeout))
+  log "waiting for $desc (timeout ${timeout}s)"
+  until "$@"; do
+    ((SECONDS < deadline)) || die "timeout after ${timeout}s waiting for $desc"
+    sleep "$interval"
+  done
+}
+
+to_bytes() {
+  [[ $1 =~ ^([0-9]+)(Ki|Mi|Gi|Ti)?$ ]] || die "unsupported size '$1'"
+  local p=0
+  case ${BASH_REMATCH[2]} in Ki) p=1 ;; Mi) p=2 ;; Gi) p=3 ;; Ti) p=4 ;; esac
+  echo $((BASH_REMATCH[1] * 1024 ** p))
+}
+
+cluster_json() { kc "$1" get cluster "$(cluster_of "$1")" -o json; }
+
+# Predicates run inside `until`, where errexit is off: every failure returns explicitly.
+is_healthy() {
+  local j
+  j=$(cluster_json "$1") || return 1
+  jq -e '.status.phase == "Cluster in healthy state"
+    and .status.readyInstances == .spec.instances' <<<"$j" >/dev/null
+}
+
+instance_pods() {
+  kc "$1" get pods -l "cnpg.io/cluster=$(cluster_of "$1"),cnpg.io/podRole=instance" -o name
+}
+
+is_hibernated() {
+  local j pods
+  j=$(cluster_json "$1") || return 1
+  jq -e 'any(.status.conditions[]?; .type == "cnpg.io/hibernation"
+    and .status == "True" and .reason == "Hibernated")' <<<"$j" >/dev/null || return 1
+  pods=$(instance_pods "$1") || return 1
+  [[ -z $pods ]]
+}
+
+primary_of() {
+  local p
+  p=$(kc "$1" get cluster "$(cluster_of "$1")" -o jsonpath='{.status.currentPrimary}')
+  [[ -n $p ]] || die "$(cluster_of "$1") has no .status.currentPrimary"
+  echo "$p"
+}
+
+data_pvcs() {
+  kc "$1" get pvc -l "cnpg.io/cluster=$(cluster_of "$1"),cnpg.io/pvcRole=PG_DATA" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | LC_ALL=C sort
+}
+
+# debug_pvcs <side>: the claims debug-up mounts, in volume order. Source: the primary's
+# data PVC. Target: all data PVCs, C-sorted so DST_PVC_1..3 are the same on every run.
+debug_pvcs() {
+  local primary
+  if [[ $1 == dst ]]; then
+    data_pvcs dst
+    return
+  fi
+  primary=$(primary_of src) || return 1
+  kc src get pvc -l "cnpg.io/cluster=$SRC_CLUSTER,cnpg.io/pvcRole=PG_DATA,cnpg.io/instanceName=$primary" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'
+}
+
+# psql_in <side> <pod> <db>, SQL on stdin, one value per output line.
+psql_in() {
+  kc "$1" exec -i "$2" -c postgres -- psql -U postgres -XAtq -v ON_ERROR_STOP=1 -d "$3" -f -
+}
+
+check_local_tools() {
+  local t missing=()
+  for t in kubectl socat jq envsubst; do
+    command -v "$t" >/dev/null || missing+=("$t")
+  done
+  ((${#missing[@]} == 0)) || die "missing local tools: ${missing[*]}"
+  log "local tools ok"
+}
+
+check_side() {
+  local ctx=$1
+  kc "$2" get --raw=/readyz >/dev/null || die "context $ctx unreachable"
+  kc "$2" get crd clusters.postgresql.cnpg.io >/dev/null || die "CNPG CRD missing in $ctx"
+  kc "$2" get storageclass "$STORAGE_CLASS" >/dev/null || die "storage class $STORAGE_CLASS missing in $ctx"
+  log "context $ctx: reachable, CNPG CRD and storage class present"
+}
+
+# Longhorn schedules into available minus reserved; 6 = 3 source + 3 target volumes.
+check_longhorn_space() {
+  local ctx=$1 need node free short=0 nodes
+  need=$((6 * $(to_bytes "$PVC_SIZE")))
+  nodes=$(kubectl --context "$ctx" -n longhorn-system get nodes.longhorn.io -o json | jq -r '
+    .items[] | .metadata.name as $n | (.spec.disks // {}) as $d
+    | [(.status.diskStatus // {}) | to_entries[]
+       | .value.storageAvailable - ($d[.key].storageReserved // 0)] | (add // 0)
+    | "\($n) \(.)"')
+  [[ -n $nodes ]] || die "no Longhorn nodes found in $ctx"
+  while read -r node free; do
+    if ((free < need)); then
+      log "context $ctx node $node: free $free < needed $need bytes"
+      short=1
+    else
+      log "context $ctx node $node: free $free >= needed $need bytes"
+    fi
+  done <<<"$nodes"
+  ((short == 0)) || die "insufficient Longhorn space in $ctx"
+}
+
+cmd_preflight() {
+  check_local_tools
+  check_side "$SRC_CONTEXT" src
+  [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || check_side "$DST_CONTEXT" dst
+  check_longhorn_space "$SRC_CONTEXT"
+  [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || check_longhorn_space "$DST_CONTEXT"
+  log "preflight ok"
+}
+
+cmd_create() {
+  render namespaces.yaml | kc src apply -f -
+  [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || render namespaces.yaml | kc dst apply -f -
+  render cluster-src.yaml | kc src apply -f -
+  render cluster-dst.yaml | kc dst apply -f -
+  local side
+  for side in src dst; do
+    wait_until "$WAIT_TIMEOUT" 10 "$(cluster_of "$side") healthy" is_healthy "$side"
+  done
+}
+
+job_finished() {
+  local j
+  j=$(kc src get job "$1" -o json) || return 1
+  jq -e 'any(.status.conditions[]?; .status == "True" and (.type == "Complete" or .type == "Failed"))' \
+    <<<"$j" >/dev/null
+}
+
+cmd_datagen() {
+  local job
+  job=$(render datagen-job.yaml | kc src create --dry-run=client -f - -o jsonpath='{.metadata.name}')
+  kc src delete job "$job" --ignore-not-found --wait=true
+  render datagen-job.yaml | kc src apply -f -
+  wait_until "$DATAGEN_TIMEOUT" 30 "job $job" job_finished "$job"
+  if ! kc src get job "$job" -o json | jq -e 'any(.status.conditions[]?; .type == "Complete" and .status == "True")' >/dev/null; then
+    kc src logs "job/$job" --tail=50 >&2 || true
+    die "job $job failed"
+  fi
+  local primary
+  primary=$(primary_of src)
+  printf "select pg_size_pretty(pg_database_size('app')) || ' (' || pg_database_size('app') || ' bytes)';\n" |
+    psql_in src "$primary" app
+}
+
+# One statement per line, each yielding exactly one `key=integer` row.
+FACTS_SQL="select 'system_identifier=' || system_identifier from pg_control_system();
+select 'pgbench_accounts=' || count(*) from pgbench_accounts;
+select 'pgbench_branches=' || count(*) from pgbench_branches;
+select 'pgbench_tellers=' || count(*) from pgbench_tellers;
+select 'pgbench_history=' || count(*) from pgbench_history;
+select 'sum_abalance=' || coalesce(sum(abalance), 0) from pgbench_accounts;
+select 'db_size_bytes=' || pg_database_size('app');"
+
+# facts <side>: a failed query, a NULL (empty line) or a missing row is an error, so two
+# failing sides can never compare equal.
+facts() {
+  local primary out line n=0 want
+  want=$(($(wc -l <<<"$FACTS_SQL")))
+  primary=$(primary_of "$1") || return 1
+  out=$(psql_in "$1" "$primary" app <<<"$FACTS_SQL") || {
+    log "snapshot facts query failed on $(cluster_of "$1") ($primary)"
+    return 1
+  }
+  while IFS= read -r line; do
+    [[ $line =~ ^[a-z_]+=-?[0-9]+$ ]] || { log "malformed snapshot fact from $(cluster_of "$1"): '$line'"; return 1; }
+    n=$((n + 1))
+  done <<<"$out"
+  ((n == want)) || { log "expected $want snapshot facts from $(cluster_of "$1"), got $n"; return 1; }
+  printf '%s\n' "$out"
+}
+
+cmd_snapshot_facts() {
+  local side
+  side=$(sides_of "${1:-}")
+  [[ $side != *" "* ]] || usage
+  facts "$side" || die "cannot read snapshot facts from $(cluster_of "$side")"
+}
+
+cmd_hibernate() {
+  local side sides
+  sides=$(sides_of "${1:-}")
+  for side in $sides; do
+    kc "$side" annotate cluster "$(cluster_of "$side")" cnpg.io/hibernation=on --overwrite
+    wait_until "$WAIT_TIMEOUT" 5 "$(cluster_of "$side") hibernated" is_hibernated "$side"
+  done
+}
+
+cmd_resume() {
+  local side sides
+  sides=$(sides_of "${1:-}")
+  for side in $sides; do
+    kc "$side" annotate cluster "$(cluster_of "$side")" cnpg.io/hibernation=off --overwrite
+    wait_until "$WAIT_TIMEOUT" 10 "$(cluster_of "$side") healthy" is_healthy "$side"
+  done
+}
+
+# Built in jq from the environment so the token never lands on a command line.
+cmd_pull_secret() {
+  : "${GHCR_USER:?set GHCR_USER}" "${GHCR_TOKEN:?set GHCR_TOKEN}"
+  export GHCR_USER GHCR_TOKEN
+  local side ns
+  for side in src dst; do
+    ns=$SRC_NS
+    [[ $side == src ]] || ns=$DST_NS
+    jq -n --arg name "$PULL_SECRET" --arg ns "$ns" '{
+      apiVersion: "v1", kind: "Secret", type: "kubernetes.io/dockerconfigjson",
+      metadata: {name: $name, namespace: $ns},
+      data: {".dockerconfigjson": ({auths: {"ghcr.io": {
+        username: env.GHCR_USER, password: env.GHCR_TOKEN,
+        auth: ("\(env.GHCR_USER):\(env.GHCR_TOKEN)" | @base64)}}} | tojson | @base64)}
+    }' | kc "$side" apply -f -
+  done
+}
+
+configmap_scripts() {
+  kc "$1" create configmap pgcopy-scripts \
+    --from-file="$SCRIPT_DIR/pod/send.sh" --from-file="$SCRIPT_DIR/pod/recv.sh" \
+    --dry-run=client -o yaml | kc "$1" apply -f -
+}
+
+cmd_debug_up() {
+  local side src_pvc dst_pvcs src_doc dst_doc
+  for side in src dst; do
+    is_hibernated "$side" || die "$(cluster_of "$side") is not hibernated"
+  done
+  src_pvc=$(debug_pvcs src) || die "cannot look up the source primary data PVC"
+  [[ -n $src_pvc && $src_pvc != *$'\n'* ]] || die "expected exactly one source primary data PVC, got '$src_pvc'"
+  dst_pvcs=$(debug_pvcs dst) || die "cannot list the target data PVCs"
+  # shellcheck disable=SC2086 # one PVC name per word
+  set -- $dst_pvcs
+  (($# == 3)) || die "expected 3 target data PVCs, got $#: $*"
+  src_doc=$(render_checked debug-src.yaml "SRC_PRIMARY_PVC=$src_pvc")
+  dst_doc=$(render_checked debug-dst.yaml "DST_PVC_1=$1" "DST_PVC_2=$2" "DST_PVC_3=$3")
+  log "source PVC $src_pvc; target PVCs $*"
+  configmap_scripts src
+  configmap_scripts dst
+  kc src apply -f - <<<"$src_doc"
+  kc dst apply -f - <<<"$dst_doc"
+  kc src wait --for=condition=Ready pod/pgcopy-src --timeout="${WAIT_TIMEOUT}s"
+  kc dst wait --for=condition=Ready pod/pgcopy-dst --timeout="${WAIT_TIMEOUT}s"
+}
+
+cmd_check_shutdown() {
+  local state
+  state=$(kc src exec pgcopy-src -- pg_controldata /src/pgdata | sed -n 's/^Database cluster state: *//p')
+  log "source cluster state: ${state:-<none>}"
+  [[ $state == "shut down" ]] || die "source is not cleanly shut down"
+}
+
+pod_claims() {
+  kc "$1" get pod "$(pod_of "$1")" --ignore-not-found \
+    -o jsonpath='{range .spec.volumes[*]}{.persistentVolumeClaim.claimName}{"\n"}{end}' | sed '/^$/d' | LC_ALL=C sort
+}
+
+cmd_prune() {
+  [[ ${1:-} == --yes ]] || die "prune deletes all target data; rerun with --yes"
+  is_hibernated dst || die "$DST_CLUSTER is not hibernated"
+  local want have
+  want=$(data_pvcs dst)
+  have=$(pod_claims dst)
+  [[ -n $want && $(wc -l <<<"$want") -eq 3 ]] || die "expected 3 target data PVCs"
+  [[ $have == "$want" ]] || die "pgcopy-dst mounts '$have', expected target PVCs '$want'"
+  log "pruning ${DST_DIRS[*]} in pgcopy-dst ($DST_CONTEXT/$DST_NS)"
+  kc dst exec pgcopy-dst -- bash -c '
+    set -euo pipefail
+    for d in "$@"; do
+      grep -qs " $d " /proc/mounts || { echo "$d is not a mount point" >&2; exit 1; }
+      find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf -- {} +
+      if [[ -n $(find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit) ]]; then
+        echo "$d is not empty after prune" >&2; exit 1
+      fi
+    done' _ "${DST_DIRS[@]}"
+  log "prune done"
+}
+
+# start_detached <side> <send|recv> <args...>: survives the end of the exec session.
+start_detached() {
+  local side=$1 name=$2
+  shift 2
+  kc "$side" exec "$(pod_of "$side")" -- bash -c '
+    out=$1 name=$2; shift 2
+    rm -rf "$out" && mkdir -p "$out"
+    nohup bash "/opt/pgcopy/$name.sh" "$@" </dev/null >"$out/$name.out" 2>&1 &' \
+    _ "$OUT" "$name" "$@"
+}
+
+read_status() {
+  kc "$1" exec "$(pod_of "$1")" -- bash -c 'cat "$1" 2>/dev/null || true' _ "$OUT/$2.status"
+}
+
+# listening_ports <side>: stream ports with a LISTEN socket in the debug pod, one per line.
+# An unreadable or unexpected socket table is an error, never an empty answer.
+listening_ports() {
+  kc "$1" exec "$(pod_of "$1")" -- bash -c '
+    set -euo pipefail
+    for f in /proc/net/tcp /proc/net/tcp6; do
+      [[ $f == /proc/net/tcp || -e $f ]] || continue
+      { IFS= read -r hdr && [[ $hdr == *local_address*st* ]]; } <"$f" || { echo "cannot parse $f" >&2; exit 1; }
+      tail -n +2 "$f" | while read -r _ l _ st _; do
+        p=$((16#${l##*:}))
+        if [[ $st == 0A ]] && ((p >= $1 && p <= $1 + $2)); then echo "$p"; fi
+      done
+    done | sort -nu' _ "$BASE_PORT" "$PARALLEL"
+}
+
+ports_listening() {
+  local open
+  open=$(listening_ports "$1") || return 1
+  (($(grep -c . <<<"$open") == PARALLEL + 1))
+}
+
+# Only a LISTEN socket blocks the reuseaddr bind of send.sh and recv.sh; TIME_WAIT does not.
+assert_ports_free() {
+  local side busy
+  for side in src dst; do
+    busy=$(listening_ports "$side") || die "cannot read the socket table in $(pod_of "$side")"
+    [[ -z $busy ]] || die "$(pod_of "$side") still listens on port(s) ${busy//$'\n'/ }"
+  done
+  log "ports $BASE_PORT..$((BASE_PORT + PARALLEL)) free in both pods"
+}
+
+# pod_cleanup <side>: stops send.sh/recv.sh and their socat/tar/pv in the debug pod, SIGKILL
+# after 15s, then drops status files so no stale ok/fail is read. Fails if any process survives.
+# Zombies are skipped: PID 1 is `sleep`, which never reaps, and a zombie holds no socket.
+pod_cleanup() {
+  kc "$1" exec "$(pod_of "$1")" -- bash -c '
+    set -euo pipefail
+    leftovers() {
+      ps -eo pid=,stat=,comm=,args= | awk '\''$2 !~ /^Z/ &&
+        ($3 ~ /^(socat|tar|pv)$/ || ($4 ~ /(^|\/)bash$/ && $5 ~ /^\/opt\/pgcopy\//))'\''
+    }
+    sig=TERM sent="" deadline=$((SECONDS + 15))
+    while :; do
+      procs=$(leftovers) || { echo "cannot list processes" >&2; exit 1; }
+      [[ -n $procs ]] || break
+      if ((SECONDS >= deadline)); then
+        [[ $sig == TERM ]] || { printf "still running after SIGKILL:\n%s\n" "$procs" >&2; exit 1; }
+        sig=KILL deadline=$((SECONDS + 10))
+      fi
+      [[ $sent == "$sig" ]] || printf "SIG%s to leftover processes:\n%s\n" "$sig" "$procs" >&2
+      sent=$sig
+      kill -s "$sig" $(awk "{ print \$1 }" <<<"$procs") 2>/dev/null || true
+      sleep 1
+    done
+    rm -f -- "$1"/send.status* "$1"/recv.status*' _ "$OUT"
+}
+
+# EXIT trap of cmd_copy: a failed or interrupted copy leaves nothing streaming anywhere.
+copy_abort() {
+  local side
+  log "copy did not finish: stopping the tunnel and the in-pod processes"
+  "$SCRIPT_DIR/tunnel.sh" down || log "WARNING: tunnel.sh down failed"
+  for side in src dst; do
+    pod_cleanup "$side" || log "WARNING: cleanup in $(pod_of "$side") failed"
+  done
+}
+
+fail_copy() {
+  log "send.status='$SEND_STATUS' recv.status='$RECV_STATUS'"
+  kc src exec pgcopy-src -- tail -n 20 "$OUT/send.out" >&2 || true
+  kc dst exec pgcopy-dst -- tail -n 20 "$OUT/recv.out" >&2 || true
+  die "copy failed; prune and rerun after fixing the cause"
+}
+
+refresh_status() {
+  SEND_STATUS=$(read_status src send) || die "cannot read send.status"
+  RECV_STATUS=$(read_status dst recv) || die "cannot read recv.status"
+  [[ $SEND_STATUS != fail* && $RECV_STATUS != fail* ]] || fail_copy
+}
+
+listeners_ready() {
+  refresh_status
+  ports_listening src && ports_listening dst
+}
+
+print_progress() {
+  kc src exec pgcopy-src -- bash -c '
+    for f in "$1"/*.log; do [[ -f $f ]] && tr "\r" "\n" <"$f" | sed "/^$/d" | tail -n 1; done' _ "$OUT" >&2 || true
+}
+
+copy_finished() {
+  refresh_status
+  print_progress
+  [[ $SEND_STATUS == ok* && $RECV_STATUS == ok* ]]
+}
+
+compare_manifests() {
+  local dir=$1 k n=${#DST_DIRS[@]} files=(manifest)
+  [[ $VERIFY == sha256 ]] && files+=(sha256)
+  local f
+  for f in "${files[@]}"; do
+    kc src exec pgcopy-src -- cat "$OUT/$f.txt" >"$dir/$f.src.txt"
+    [[ -s $dir/$f.src.txt ]] || die "sender $f.txt is empty"
+    for ((k = 1; k <= n; k++)); do
+      kc dst exec pgcopy-dst -- cat "$OUT/${f}_$k.txt" >"$dir/${f}_$k.txt"
+      if ! cmp -s "$dir/$f.src.txt" "$dir/${f}_$k.txt"; then
+        diff -u "$dir/$f.src.txt" "$dir/${f}_$k.txt" | head -n 40 >&2 || true
+        die "$f mismatch for destination $k ($dir)"
+      fi
+    done
+  done
+  grep -q 'pgdata/PG_VERSION' "$dir/manifest.src.txt" || die "sender manifest has no pgdata/PG_VERSION"
+  log "manifests equal for all $n destinations ($dir)"
+}
+
+cmd_copy() {
+  local dir common=(--parallel "$PARALLEL" --base-port "$BASE_PORT" --compress "$COMPRESS" --out "$OUT")
+  [[ $VERIFY == sha256 ]] && common+=(--verify sha256)
+  dir="$STATE_DIR/copy"
+  mkdir -p "$dir"
+  SEND_STATUS='' RECV_STATUS=''
+  local side
+  for side in src dst; do
+    pod_cleanup "$side" || die "cannot stop leftover processes in $(pod_of "$side")"
+  done
+  assert_ports_free
+  # bash runs the EXIT trap on INT, TERM and HUP too, so this covers interrupts.
+  trap copy_abort EXIT
+  start_detached dst recv --dest "$(IFS=,; echo "${DST_DIRS[*]}")" "${common[@]}"
+  start_detached src send --root /src --zstd-level "$ZSTD_LEVEL" "${common[@]}"
+  wait_until "$WAIT_TIMEOUT" 5 "pod listeners on ports $BASE_PORT..$((BASE_PORT + PARALLEL))" listeners_ready
+  "$SCRIPT_DIR/tunnel.sh" up
+  wait_until "$COPY_TIMEOUT" 10 "copy to finish" copy_finished
+  "$SCRIPT_DIR/tunnel.sh" down
+  trap - EXIT
+  compare_manifests "$dir"
+  local bytes secs
+  read -r _ bytes secs <<<"$SEND_STATUS"
+  awk -v b="$bytes" -v s="$secs" 'BEGIN { printf "copied %.0f bytes in %.0f s: %.1f MB/s\n", b, s, (s > 0 ? b / s / 1e6 : 0) }'
+}
+
+pv_names_of_claims() {
+  local side=$1 c pv
+  shift
+  for c in "$@"; do
+    pv=$(kc "$side" get pvc "$c" -o jsonpath='{.spec.volumeName}') || return 1
+    [[ -n $pv ]] || { log "PVC $c is not bound to a volume"; return 1; }
+    echo "$pv"
+  done
+}
+
+# detached <side> <pv...>: no VolumeAttachment references any of the PVs.
+detached() {
+  local va
+  va=$(kc "$1" get volumeattachments -o json) || return 1
+  jq -e --args '[.items[] | select(.spec.source.persistentVolumeName as $p | $ARGS.positional | index($p))]
+    | length == 0' "${@:2}" <<<"$va" >/dev/null
+}
+
+# debug_volumes <side>: PVs the debug pod mounts or debug-up would mount, so a rerun after
+# the pod is gone still waits for them to detach.
+debug_volumes() {
+  local mounted want claims
+  mounted=$(pod_claims "$1") || die "cannot read the claims of $(pod_of "$1")"
+  want=$(debug_pvcs "$1") || die "cannot look up the debug PVCs of $(cluster_of "$1")"
+  [[ -n $want ]] || die "no data PVCs found for $(cluster_of "$1")"
+  claims=$(printf '%s\n' "$mounted" "$want" | sed '/^$/d' | LC_ALL=C sort -u | paste -sd ' ' -)
+  # shellcheck disable=SC2086 # one PVC name per word
+  pv_names_of_claims "$1" $claims | paste -sd ' ' - || die "cannot resolve the volumes of $claims"
+}
+
+cmd_debug_down() {
+  local side src_pvs dst_pvs
+  src_pvs=$(debug_volumes src) || exit 1
+  dst_pvs=$(debug_volumes dst) || exit 1
+  for side in src dst; do
+    kc "$side" delete pod "$(pod_of "$side")" --ignore-not-found --wait=true --timeout="${WAIT_TIMEOUT}s"
+    kc "$side" delete configmap pgcopy-scripts --ignore-not-found
+  done
+  # Running instances keep their volumes attached, so the wait below could never succeed.
+  for side in src dst; do
+    is_hibernated "$side" || die "$(cluster_of "$side") is not hibernated, cannot confirm its volumes detached"
+  done
+  # shellcheck disable=SC2086 # one PV name per word
+  wait_until "$WAIT_TIMEOUT" 5 "VolumeAttachments gone for $src_pvs" detached src $src_pvs
+  # shellcheck disable=SC2086
+  wait_until "$WAIT_TIMEOUT" 5 "VolumeAttachments gone for $dst_pvs" detached dst $dst_pvs
+  log "debug pods removed, volumes detached"
+}
+
+replica_sees() {
+  local out
+  out=$(printf "select count(*) from pgcopy_verify where token = '%s';\n" "$2" | psql_in dst "$1" postgres 2>/dev/null) || return 1
+  [[ $out == 1 ]]
+}
+
+cmd_verify() {
+  local j primary n token pod pods src_facts dst_facts
+  is_healthy dst || die "$DST_CLUSTER is not healthy"
+  j=$(cluster_json dst) || die "cannot read cluster $DST_CLUSTER"
+  jq -e '.status.readyInstances == 3' <<<"$j" >/dev/null || die "$DST_CLUSTER is not 3/3 ready"
+  is_healthy src || die "$SRC_CLUSTER must be running to compare facts (resume src)"
+  primary=$(primary_of dst) || exit 1
+  n=$(echo "select count(*) from pg_stat_replication where state = 'streaming';" | psql_in dst "$primary" postgres) ||
+    die "replication query failed on $primary"
+  [[ $n == 2 ]] || die "expected 2 streaming replicas on $primary, got '$n'"
+  log "replication: 2 streaming"
+  src_facts=$(facts src) || die "cannot read snapshot facts from $SRC_CLUSTER"
+  dst_facts=$(facts dst) || die "cannot read snapshot facts from $DST_CLUSTER"
+  if [[ $src_facts != "$dst_facts" ]]; then
+    diff <(echo "$src_facts") <(echo "$dst_facts") >&2 || true
+    die "snapshot facts differ between source and target"
+  fi
+  log "snapshot facts equal: $(tr '\n' ' ' <<<"$dst_facts")"
+  token="verify-$$-$RANDOM"
+  printf "create table if not exists pgcopy_verify (token text); insert into pgcopy_verify values ('%s');\n" "$token" |
+    psql_in dst "$primary" postgres || die "verify write failed on $primary"
+  pods=$(instance_pods dst) || die "cannot list $DST_CLUSTER instance pods"
+  pods=$(grep -vx "$primary" <<<"${pods//pod\//}" || true)
+  [[ $(wc -l <<<"$pods") -eq 2 && -n $pods ]] || die "expected 2 replica pods, got '$pods'"
+  for pod in $pods; do
+    wait_until 120 2 "write visible on $pod" replica_sees "$pod" "$token"
+  done
+  echo "drop table pgcopy_verify;" | psql_in dst "$primary" postgres || die "cannot drop pgcopy_verify on $primary"
+  log "verify ok"
+}
+
+main() {
+  local cmd=${1:-}
+  [[ -n $cmd ]] || usage
+  shift
+  validate_config
+  mkdir -p "$STATE_DIR"
+  case $cmd in
+    preflight) cmd_preflight ;;
+    create) cmd_create ;;
+    datagen) cmd_datagen ;;
+    snapshot-facts) cmd_snapshot_facts "$@" ;;
+    hibernate) cmd_hibernate "$@" ;;
+    resume) cmd_resume "$@" ;;
+    pull-secret) cmd_pull_secret ;;
+    debug-up) cmd_debug_up ;;
+    check-shutdown) cmd_check_shutdown ;;
+    prune) cmd_prune "$@" ;;
+    copy) cmd_copy ;;
+    debug-down) cmd_debug_down ;;
+    verify) cmd_verify ;;
+    *) usage ;;
+  esac
+}
+
+# Sourcing (tests/render.sh) loads the functions without running a subcommand.
+[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"
