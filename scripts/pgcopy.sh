@@ -171,25 +171,74 @@ check_side() {
   log "context $ctx: reachable, CNPG CRD and storage class present"
 }
 
-# Longhorn schedules into available minus reserved; 6 = 3 source + 3 target volumes.
+# check_longhorn_space <context>: PVC_SIZE replica slots per eligible disk under both limits of
+# Longhorn's IsSchedulableToDisk (v1.12), the usage limit taken at full PVC_SIZE because the copy
+# fills every volume. 6 volumes = 3 source + 3 target.
 check_longhorn_space() {
-  local ctx=$1 need node free short=0 nodes
-  need=$((6 * $(to_bytes "$PVC_SIZE")))
-  nodes=$(kubectl --context "$ctx" -n longhorn-system get nodes.longhorn.io -o json | jq -r '
-    .items[] | .metadata.name as $n | (.spec.disks // {}) as $d
-    | [(.status.diskStatus // {}) | to_entries[]
-       | .value.storageAvailable - ($d[.key].storageReserved // 0)] | (add // 0)
-    | "\($n) \(.)"')
-  [[ -n $nodes ]] || die "no Longhorn nodes found in $ctx"
-  while read -r node free; do
-    if ((free < need)); then
-      log "context $ctx node $node: free $free < needed $need bytes"
-      short=1
-    else
-      log "context $ctx node $node: free $free >= needed $need bytes"
-    fi
-  done <<<"$nodes"
-  ((short == 0)) || die "insufficient Longhorn space in $ctx"
+  local ctx=$1 volumes=6 size sc prov nodes settings report replicas total local_slots
+  size=$(to_bytes "$PVC_SIZE")
+  sc=$(kubectl --context "$ctx" get storageclass "$STORAGE_CLASS" -o json) ||
+    die "cannot read storage class $STORAGE_CLASS in $ctx"
+  prov=$(jq -er '.provisioner' <<<"$sc") || die "storage class $STORAGE_CLASS in $ctx has no provisioner"
+  if [[ $prov != driver.longhorn.io ]]; then
+    log "context $ctx: storage class $STORAGE_CLASS is provisioned by $prov, not Longhorn: space check skipped"
+    return 0
+  fi
+  nodes=$(kubectl --context "$ctx" -n longhorn-system get nodes.longhorn.io -o json) ||
+    die "cannot list Longhorn nodes in $ctx"
+  settings=$(kubectl --context "$ctx" -n longhorn-system get settings.longhorn.io -o json) ||
+    die "cannot list Longhorn settings in $ctx"
+  # Through stdin, not --argjson: node JSON can exceed the 128 KiB Linux limit for one argument.
+  report=$(printf '%s\n' "$sc" "$nodes" "$settings" | jq -rs --argjson size "$size" '
+    .[0] as $sc | .[1].items as $nodes | .[2].items as $settings
+    | def setting($n): first($settings[] | select(.metadata.name == $n) | .value) // null;
+      def pct($n): setting($n) | if type == "string" and test("^[0-9]+$") then tonumber
+        else error("Longhorn setting \($n) is missing or not an integer") end;
+      def ok($t): any(.conditions[]?; .type == $t and .status == "True");
+      def tags_ok($tags; $sel; $allow_empty):
+        if $sel == [] then $allow_empty or $tags == [] else $sel - $tags == [] end;
+      ($sc.parameters // {}) as $p
+    | ($p.dataEngine // "v1") as $engine
+    | ({v1: "filesystem", v2: "block"}[$engine] // error("unknown Longhorn dataEngine \($engine)")) as $disk_type
+    | (($p.numberOfReplicas
+        // (setting("default-replica-count") | fromjson? // . | if type == "object" then .[$engine] else . end))
+       | tostring | if test("^[1-9][0-9]*$") then tonumber else error("no replica count for \($engine) volumes") end
+      ) as $replicas
+    | pct("storage-over-provisioning-percentage") as $over
+    | pct("storage-minimal-available-percentage") as $min_avail
+    | ($p.nodeSelector // "" | split(",") | map(select(. != ""))) as $node_sel
+    | ($p.diskSelector // "" | split(",") | map(select(. != ""))) as $disk_sel
+    | (setting("allow-empty-node-selector-volume") != "false") as $empty_node_ok
+    | (setting("allow-empty-disk-selector-volume") != "false") as $empty_disk_ok
+    | if $nodes == [] then error("no Longhorn nodes") else . end
+    | [$nodes[]
+       | (.metadata.deletionTimestamp == null and .spec.allowScheduling == true and (.spec.evictionRequested | not)
+          and (.status | ok("Ready") and ok("Schedulable")) and tags_ok(.spec.tags // []; $node_sel; $empty_node_ok)) as $up
+       | .spec.disks as $spec
+       | {name: .metadata.name, up: $up, slots: ([.status.diskStatus // {} | to_entries[]
+           | ($spec[.key] // {}) as $d | .value
+           | select($up and $d.allowScheduling == true and ($d.evictionRequested | not)
+               and ($d.diskType // "filesystem") == $disk_type and ok("Schedulable")
+               and tags_ok($d.tags // []; $disk_sel; $empty_disk_ok))
+           | [((((.storageMaximum // 0) - ($d.storageReserved // 0)) * $over / 100 | floor) - (.storageScheduled // 0)),
+              ((.storageAvailable // 0) - ((.storageMaximum // 0) * $min_avail / 100 | floor))]
+           | map(. / $size | floor) | min | if . < 0 then 0 else . end] | add // 0)}] as $per_node
+    | "\($replicas) \($per_node | map(.slots) | add) \($per_node | map([.slots, 2] | min) | add)",
+      ($per_node[] | "\(.name)\t\(.slots)\t\(if .up then "" else "not schedulable" end)")') ||
+    die "cannot evaluate Longhorn capacity in $ctx"
+  read -r replicas total local_slots <<<"$report"
+  [[ $replicas =~ ^[1-9][0-9]*$ && $total =~ ^[0-9]+$ && $local_slots =~ ^[0-9]+$ ]] ||
+    die "unexpected Longhorn capacity report for $ctx: $report"
+  sed 1d <<<"$report" | while IFS=$'\t' read -r node slots note; do
+    log "context $ctx node $node: room for $slots $PVC_SIZE replica(s)${note:+ ($note)}"
+  done
+  log "context $ctx: room for $total replicas, $volumes volumes x $replicas replica(s) need $((volumes * replicas))"
+  ((total >= volumes * replicas)) ||
+    die "insufficient Longhorn space in $ctx: room for $((total / replicas)) of $volumes $PVC_SIZE volumes"
+  # CNPG spreads a cluster's 3 instances over distinct nodes, so one node serves at most 2 of the
+  # 6 volumes (one per cluster) locally: local_slots sums min(slots, 2) over the nodes.
+  ((local_slots >= volumes)) ||
+    log "WARNING: context $ctx: the room sits on too few nodes for every volume to keep a replica on its instance's node; volumes will concentrate and run remote"
 }
 
 cmd_preflight() {
