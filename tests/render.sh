@@ -3,8 +3,8 @@
 # the debug pods in volume order, stateful subcommands refuse to guess a kubectl context,
 # assert_offline sees any active CNPG pod, read_status reports a vanished script as fail,
 # assert_tunnel_alive needs both port-forwards, an empty PULL_SECRET renders no imagePullSecrets,
-# check_longhorn_space counts replica slots by Longhorn's scheduling rule, and check_node_memory
-# counts requestable memory the way the scheduler does.
+# check_longhorn_space counts replica slots by Longhorn's scheduling rule, check_node_memory
+# counts requestable memory the way the scheduler does, and preflight skips both once a cluster exists.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -284,5 +284,44 @@ PG_MEM_REQUEST=lots
 mem_is 1 1 "$(mem_pods "$fits")"
 [[ $MEM_OUT == *"bad memory quantity lots"* ]] || fail "bad PG_MEM_REQUEST not reported: $MEM_OUT"
 PG_MEM_REQUEST=512Mi
+
+# From here on the checks of cmd_preflight only report that they ran, and kubectl serves only the
+# two cluster lookups, each answered by the PF_SRC or PF_DST stub body.
+check_local_tools() { log "ran tools"; }
+check_side() { log "ran side $1"; }
+check_longhorn_space() { log "ran longhorn $1"; }
+check_node_memory() { log "ran memory $1 $2"; }
+kubectl() {
+  case "$*" in
+    "--context $SRC_CONTEXT -n $SRC_NS get cluster $SRC_CLUSTER --ignore-not-found -o name") eval "$PF_SRC" ;;
+    "--context $DST_CONTEXT -n $DST_NS get cluster $DST_CLUSTER --ignore-not-found -o name") eval "$PF_DST" ;;
+    *) echo "kubectl stub: unexpected call: $*" >&2; return 1 ;;
+  esac
+}
+
+# preflight_is <exit code> <src lookup> <dst lookup> <ran lines>: cmd_preflight output lands in PF_OUT.
+preflight_is() {
+  local rc=0 ran
+  PF_OUT=$(PF_SRC=$2 PF_DST=$3 cmd_preflight 2>&1) || rc=$?
+  ran=$(sed -n 's/^\[pgcopy\] ran //p' <<<"$PF_OUT")
+  [[ $PF_OUT != *"kubectl stub:"* && $rc == "$1" && $ran == "$4" ]] ||
+    fail "cmd_preflight: exit $rc, expected $1 after running '$4': $PF_OUT"
+}
+
+absent=':' exists='echo cluster.postgresql.cnpg.io/x'
+basic=$'tools\nside render-src\nside render-dst'
+skip_msg() { echo "[pgcopy] SKIP capacity checks: cluster $1 already exists in $2; they apply before create"; }
+preflight_is 0 "$absent" "$absent" "$basic"$'\nlonghorn render-src\nlonghorn render-dst\nmemory render-src 1\nmemory render-dst 1'
+[[ $PF_OUT != *SKIP* && $PF_OUT == *"preflight ok"* ]] || fail "preflight with no clusters: $PF_OUT"
+preflight_is 0 "$exists" "$absent" "$basic"
+[[ $PF_OUT == *"$(skip_msg "$SRC_CLUSTER" "render-src/$SRC_NS")"* && $PF_OUT == *"preflight ok"* ]] ||
+  fail "no SKIP line for an existing source cluster: $PF_OUT"
+preflight_is 0 "$absent" "$exists" "$basic"
+[[ $PF_OUT == *"$(skip_msg "$DST_CLUSTER" "render-dst/$DST_NS")"* ]] || fail "no SKIP line for an existing target cluster: $PF_OUT"
+# A failed lookup is never "absent", so it cannot reach the capacity checks either.
+preflight_is 1 'echo "error: Unauthorized" >&2; return 1' "$absent" "$basic"
+[[ $PF_OUT == *"cannot look up cluster $SRC_CLUSTER in render-src/$SRC_NS"* ]] || fail "source lookup error not reported: $PF_OUT"
+preflight_is 1 "$absent" 'return 1' "$basic"
+[[ $PF_OUT == *"cannot look up cluster $DST_CLUSTER in render-dst/$DST_NS"* ]] || fail "target lookup error not reported: $PF_OUT"
 
 echo "[render] PASS"
