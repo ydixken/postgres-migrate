@@ -3,7 +3,8 @@
 # the debug pods in volume order, stateful subcommands refuse to guess a kubectl context,
 # assert_offline sees any active CNPG pod, read_status reports a vanished script as fail,
 # assert_tunnel_alive needs both port-forwards, an empty PULL_SECRET renders no imagePullSecrets,
-# and check_longhorn_space counts replica slots by Longhorn's scheduling rule.
+# check_longhorn_space counts replica slots by Longhorn's scheduling rule, and check_node_memory
+# counts requestable memory the way the scheduler does.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -233,5 +234,55 @@ longhorn_is 1 any "$short"
 LH_PROVISIONER=rancher.io/local-path
 longhorn_is 0 any "$short"
 [[ $LH_OUT == *skipped* ]] || fail "check_longhorn_space did not say it skips a non-Longhorn StorageClass: $LH_OUT"
+
+# From here on kubectl serves only the reads of check_node_memory mem-ctx.
+kubectl() {
+  case "$*" in
+    "--context mem-ctx get nodes -o json") printf '%s\n' "$MEM_NODES" ;;
+    "--context mem-ctx get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed -o json")
+      printf '%s\n' "$STUB_PODS" ;;
+    *) echo "kubectl stub: unexpected call: $*" >&2; return 1 ;;
+  esac
+}
+
+# mem_pods <rows>: pods from [node or null, [container requests], [init container requests]] rows.
+mem_pods() {
+  jq -c 'def ctrs: map({resources: {requests: {memory: .}}});
+    {items: map(. as [$node, $app, $init] | {spec: {nodeName: $node, containers: ($app | ctrs), initContainers: ($init | ctrs)}})}' <<<"$1"
+}
+
+# mem_is <exit code> <clusters> <pods>: check_node_memory output lands in MEM_OUT.
+mem_is() {
+  local rc=0
+  MEM_OUT=$(STUB_PODS=$3 check_node_memory mem-ctx "$2" 2>&1) || rc=$?
+  [[ $MEM_OUT != *"kubectl stub:"* && $rc == "$1" ]] ||
+    fail "check_node_memory $2: exit $rc, expected $1: $MEM_OUT"
+}
+
+# Three 2Gi nodes; n4 is huge but NoSchedule-tainted and n5 cordoned, so neither may count.
+MEM_NODES=$(jq -c -n 'def node($n; $mem): {metadata: {name: $n}, spec: {},
+    status: {allocatable: {memory: $mem}, conditions: [{type: "Ready", status: "True"}]}};
+  {items: [node("n1"; "2Gi"), node("n2"; "2097152Ki"), node("n3"; "2Gi"),
+    (node("n4"; "64Gi") | .spec.taints = [{key: "node-role.kubernetes.io/control-plane", effect: "NoSchedule"}]),
+    (node("n5"; "64Gi") | .spec.unschedulable = true)]}')
+PG_MEM_REQUEST=512Mi
+# n1 sums its containers to 1.5Gi; n2 takes its largest init, not inits summed or added to the app; the
+# pending pod has no node.
+fits='[["n1", ["1073741824", "512Mi"], []], ["n2", ["256Mi"], ["1536Mi", "1536Mi"]], ["n3", ["100M"], []],
+  [null, ["10Gi"], []]]'
+mem_is 0 1 "$(mem_pods "$fits")"
+[[ $(grep 'node n1:' <<<"$MEM_OUT") == *" 512 MiB"* ]] || fail "n1 not reported with 512 MiB free: $MEM_OUT"
+[[ $(grep 'node n4:' <<<"$MEM_OUT") == *"not schedulable or tainted"* ]] || fail "n4 not reported as tainted: $MEM_OUT"
+# Both clusters in one context need two slots on each of three nodes.
+mem_is 1 2 "$(mem_pods "$fits")"
+# The init container leaves n3 448Mi, so only two nodes fit and the tainted n4 must not fill in.
+mem_is 1 1 "$(mem_pods '[["n1", ["1536Mi"], []], ["n2", ["256Mi"], ["1536Mi"]], ["n3", ["100Mi"], ["1600Mi"]]]')"
+[[ $MEM_OUT == *"insufficient requestable memory in mem-ctx: 2 of 3"* ]] || fail "unexpected shortage message: $MEM_OUT"
+# n3 alone has room for three instances, but they must land on distinct nodes.
+mem_is 1 1 "$(mem_pods '[["n1", ["2Gi"], []], ["n2", ["2Gi"], []]]')"
+PG_MEM_REQUEST=lots
+mem_is 1 1 "$(mem_pods "$fits")"
+[[ $MEM_OUT == *"bad memory quantity lots"* ]] || fail "bad PG_MEM_REQUEST not reported: $MEM_OUT"
+PG_MEM_REQUEST=512Mi
 
 echo "[render] PASS"
