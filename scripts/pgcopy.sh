@@ -243,12 +243,57 @@ check_longhorn_space() {
     log "WARNING: context $ctx: the room sits on too few nodes for every volume to keep a replica on its instance's node; volumes will concentrate and run remote"
 }
 
+# check_node_memory <context> <clusters>: PG_MEM_REQUEST instance slots per schedulable, untainted
+# node, as the scheduler counts requests: max(app containers + sidecars, largest init) + overhead.
+# Capping each node at <clusters> slots makes the sum the number of instances on distinct nodes.
+check_node_memory() {
+  local ctx=$1 clusters=$2 instances=3 nodes pods report slots
+  nodes=$(kubectl --context "$ctx" get nodes -o json) || die "cannot list nodes in $ctx"
+  pods=$(kubectl --context "$ctx" get pods -A --field-selector=status.phase!=Succeeded,status.phase!=Failed -o json) ||
+    die "cannot list pods in $ctx"
+  report=$(printf '%s\n' "$nodes" "$pods" | jq -rs --arg req "$PG_MEM_REQUEST" --argjson cap "$clusters" '
+    def bytes: tostring | if test("^[0-9]+(\\.[0-9]+)?([eE][0-9]+)?$") then tonumber
+      else (capture("^(?<n>[0-9]+(\\.[0-9]+)?)(?<u>m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)$")
+        // error("bad memory quantity \(.)"))
+        | (.n | tonumber) * ({m: 0.001, k: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18}[.u]
+          // pow(1024; {Ki: 1, Mi: 2, Gi: 3, Ti: 4, Pi: 5, Ei: 6}[.u])) end;
+    def req: .resources.requests.memory // 0 | bytes;
+    def pod_req: ([.spec.containers[]?, (.spec.initContainers[]? | select(.restartPolicy == "Always")) | req] | add // 0) as $run
+      | ([.spec.initContainers[]? | select(.restartPolicy != "Always") | req] | max // 0) as $init
+      | (.spec.overhead.memory // 0 | bytes) + ([$run, $init] | max);
+    .[0].items as $nodes | ($req | bytes) as $need
+    | if $need <= 0 then error("PG_MEM_REQUEST must be positive") else . end
+    | (reduce (.[1].items[] | select(.spec.nodeName != null)) as $p ({}; .[$p.spec.nodeName] += ($p | pod_req))) as $used
+    | [$nodes[] | (.spec.unschedulable != true and any(.status.conditions[]?; .type == "Ready" and .status == "True")
+         and all(.spec.taints[]?; .effect == "PreferNoSchedule")) as $up
+       | ((.status.allocatable.memory | bytes) - ($used[.metadata.name] // 0)) as $free
+       | {name: .metadata.name, up: $up, free: $free,
+          slots: (if $up then [[($free / $need | floor), $cap] | min, 0] | max else 0 end)}] as $per_node
+    | "\($per_node | map(.slots) | add // 0)",
+      ($per_node[] | "\(.name)\t\(.free / 1048576 | floor)\t\(if .up then "" else "not schedulable or tainted" end)")') ||
+    die "cannot evaluate requestable memory in $ctx"
+  slots=$(head -n 1 <<<"$report")
+  [[ $slots =~ ^[0-9]+$ ]] || die "unexpected memory report for $ctx: $report"
+  sed 1d <<<"$report" | while IFS=$'\t' read -r node mib note; do
+    log "context $ctx node $node: ${mib} MiB requestable memory${note:+ ($note)}"
+  done
+  ((slots >= instances * clusters)) ||
+    die "insufficient requestable memory in $ctx: $slots of $((instances * clusters)) instances fit on distinct nodes with PG_MEM_REQUEST=$PG_MEM_REQUEST"
+  log "context $ctx: $((instances * clusters)) instances of $PG_MEM_REQUEST fit on distinct nodes"
+}
+
 cmd_preflight() {
   check_local_tools
   check_side "$SRC_CONTEXT" src
   [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || check_side "$DST_CONTEXT" dst
   check_longhorn_space "$SRC_CONTEXT"
   [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || check_longhorn_space "$DST_CONTEXT"
+  if [[ $DST_CONTEXT == "$SRC_CONTEXT" ]]; then
+    check_node_memory "$SRC_CONTEXT" 2
+  else
+    check_node_memory "$SRC_CONTEXT" 1
+    check_node_memory "$DST_CONTEXT" 1
+  fi
   log "preflight ok"
 }
 
