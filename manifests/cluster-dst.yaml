@@ -16,7 +16,7 @@ spec:
       owner: app
   resources:
     requests:
-      cpu: "1"
-      memory: 2Gi
+      cpu: "${PG_CPU_REQUEST}"
+      memory: ${PG_MEM_REQUEST}
     limits:
-      memory: 2Gi
+      memory: ${PG_MEM_LIMIT}
