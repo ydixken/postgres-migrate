@@ -1,0 +1,4 @@
+# Local copy state (STATE_DIR overrides) and logs
+pgcopy-state/
+*.log
+.DS_Store
