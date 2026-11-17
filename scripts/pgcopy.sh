@@ -282,17 +282,32 @@ check_node_memory() {
   log "context $ctx: $((instances * clusters)) instances of $PG_MEM_REQUEST fit on distinct nodes"
 }
 
+# cmd_preflight: the capacity checks count room for clusters create has yet to add, so they are
+# skipped once either cluster exists. --ignore-not-found lets only NotFound read as absent.
 cmd_preflight() {
+  local side ctx ns found
+  local existing=no
   check_local_tools
   check_side "$SRC_CONTEXT" src
   [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || check_side "$DST_CONTEXT" dst
-  check_longhorn_space "$SRC_CONTEXT"
-  [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || check_longhorn_space "$DST_CONTEXT"
-  if [[ $DST_CONTEXT == "$SRC_CONTEXT" ]]; then
-    check_node_memory "$SRC_CONTEXT" 2
-  else
-    check_node_memory "$SRC_CONTEXT" 1
-    check_node_memory "$DST_CONTEXT" 1
+  for side in src dst; do
+    ctx=$SRC_CONTEXT ns=$SRC_NS
+    [[ $side == src ]] || ctx=$DST_CONTEXT ns=$DST_NS
+    found=$(kc "$side" get cluster "$(cluster_of "$side")" --ignore-not-found -o name) ||
+      die "cannot look up cluster $(cluster_of "$side") in $ctx/$ns"
+    [[ -n $found ]] || continue
+    log "SKIP capacity checks: cluster $(cluster_of "$side") already exists in $ctx/$ns; they apply before create"
+    existing=yes
+  done
+  if [[ $existing == no ]]; then
+    check_longhorn_space "$SRC_CONTEXT"
+    [[ $DST_CONTEXT == "$SRC_CONTEXT" ]] || check_longhorn_space "$DST_CONTEXT"
+    if [[ $DST_CONTEXT == "$SRC_CONTEXT" ]]; then
+      check_node_memory "$SRC_CONTEXT" 2
+    else
+      check_node_memory "$SRC_CONTEXT" 1
+      check_node_memory "$DST_CONTEXT" 1
+    fi
   fi
   log "preflight ok"
 }
