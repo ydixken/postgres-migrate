@@ -377,8 +377,17 @@ start_detached() {
     _ "$OUT" "$name" "$@"
 }
 
+# read_status <side> <send|recv>: the status file, empty while the script runs (as `bash <script>`
+# or, until nohup execs bash, `nohup bash <script>`), or a synthetic fail when it is gone without one.
+# The file is read again after the process check, so a status written in between is not a crash.
 read_status() {
-  kc "$1" exec "$(pod_of "$1")" -- bash -c 'cat "$1" 2>/dev/null || true' _ "$OUT/$2.status"
+  kc "$1" exec "$(pod_of "$1")" -- bash -c '
+    f=$1/$2.status
+    if [[ -e $f ]]; then cat "$f"; exit; fi
+    procs=$(ps -eo stat=,args=) || { echo "cannot list processes" >&2; exit 1; }
+    awk -v s="/opt/pgcopy/$2.sh" '\''$1 !~ /^Z/ && (($2 ~ /(^|\/)bash$/ && $3 == s) ||
+      ($2 ~ /(^|\/)nohup$/ && $3 ~ /(^|\/)bash$/ && $4 == s)) { n++ } END { exit !n }'\'' <<<"$procs" && exit
+    cat "$f" 2>/dev/null || echo "fail $2.sh is not running and wrote no status"' _ "$OUT" "$2"
 }
 
 # listening_ports <side>: stream ports with a LISTEN socket in the debug pod, one per line.
@@ -471,10 +480,38 @@ print_progress() {
     for f in "$1"/*.log; do [[ -f $f ]] && tr "\r" "\n" <"$f" | sed "/^$/d" | tail -n 1; done' _ "$OUT" >&2 || true
 }
 
+# Bridges exit as soon as their stream ends, so only the two port-forwards must outlive the copy.
+assert_tunnel_alive() {
+  local st want=2
+  [[ ${TUNNEL_SKIP_PORTFORWARD:-0} != 1 ]] || want=0
+  st=$("$SCRIPT_DIR/tunnel.sh" status) || die "cannot read the tunnel status"
+  (($(grep -cE '^pf-(src|dst) +[0-9]+ +running$' <<<"$st") == want)) && return
+  printf '%s\n' "$st" >&2
+  tail -n 5 "$STATE_DIR"/pf-*.log >&2 || true
+  log "a kubectl port-forward of the tunnel exited during the copy"
+  fail_copy
+}
+
 copy_finished() {
   refresh_status
   print_progress
-  [[ $SEND_STATUS == ok* && $RECV_STATUS == ok* ]]
+  [[ $SEND_STATUS == ok* && $RECV_STATUS == ok* ]] && return
+  assert_tunnel_alive
+  return 1
+}
+
+# assert_offline <when>: neither cluster runs a pod, so no PVC can change under the copy.
+# Any phase other than Succeeded/Failed counts, which also catches CNPG join and initdb jobs.
+assert_offline() {
+  local side pods
+  for side in src dst; do
+    is_hibernated "$side" || die "$1: $(cluster_of "$side") is not hibernated or still has instance pods"
+    pods=$(kc "$side" get pods -l "cnpg.io/cluster=$(cluster_of "$side")" \
+      --field-selector=status.phase!=Succeeded,status.phase!=Failed -o name) ||
+      die "$1: cannot list the pods of $(cluster_of "$side")"
+    [[ -z $pods ]] || die "$1: $(cluster_of "$side") has active pods: ${pods//$'\n'/ }"
+  done
+  log "$1: $SRC_CLUSTER and $DST_CLUSTER hibernated, no CNPG pods active"
 }
 
 compare_manifests() {
@@ -502,6 +539,7 @@ cmd_copy() {
   dir="$STATE_DIR/copy"
   mkdir -p "$dir"
   SEND_STATUS='' RECV_STATUS=''
+  assert_offline "before copy"
   local side
   for side in src dst; do
     pod_cleanup "$side" || die "cannot stop leftover processes in $(pod_of "$side")"
@@ -517,6 +555,7 @@ cmd_copy() {
   "$SCRIPT_DIR/tunnel.sh" down
   trap - EXIT
   compare_manifests "$dir"
+  (assert_offline "after copy") || die "a cluster was not offline after the copy; target data is untrusted, prune and rerun"
   local bytes secs
   read -r _ bytes secs <<<"$SEND_STATUS"
   awk -v b="$bytes" -v s="$secs" 'BEGIN { printf "copied %.0f bytes in %.0f s: %.1f MB/s\n", b, s, (s > 0 ? b / s / 1e6 : 0) }'
