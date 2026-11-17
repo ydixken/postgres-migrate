@@ -61,13 +61,15 @@ sides_of() {
 }
 
 # render <manifest> [NAME=value...]: envsubst is restricted to config.env names plus the
-# given runtime names, so any other `$` in a manifest survives.
+# given runtime names, so any other `$` in a manifest survives. An empty PULL_SECRET drops
+# every line that uses it, so a public image renders without imagePullSecrets.
 render() {
   local file=$1 kv names
   shift
   names=$(sed -n 's/^export \([A-Z_][A-Z0-9_]*\)=.*/${\1}/p' "$CONFIG")
   for kv in "$@"; do names+=" \${${kv%%=*}}"; done
-  env "$@" envsubst "$names" <"$MANIFESTS/$file"
+  if [[ -n $PULL_SECRET ]]; then cat "$MANIFESTS/$file"; else grep -vF '${PULL_SECRET}' "$MANIFESTS/$file"; fi |
+    env "$@" envsubst "$names"
 }
 
 # render_checked <manifest> NAME=value...: an empty runtime value or a ${...} left over
@@ -338,6 +340,10 @@ cmd_resume() {
 
 # Built in jq from the environment so the token never lands on a command line.
 cmd_pull_secret() {
+  if [[ -z $PULL_SECRET ]]; then
+    log "skipped: PULL_SECRET is empty, so the debug pods pull $DEBUG_IMAGE without credentials"
+    return 0
+  fi
   : "${GHCR_USER:?set GHCR_USER}" "${GHCR_TOKEN:?set GHCR_TOKEN}"
   export GHCR_USER GHCR_TOKEN
   local side ns

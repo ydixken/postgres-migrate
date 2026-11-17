@@ -11,8 +11,8 @@ spec:
   restartPolicy: Never
   # sleep as PID 1 ignores SIGTERM; do not wait the default 30s on delete.
   terminationGracePeriodSeconds: 1
-  imagePullSecrets:
-    - name: ${PULL_SECRET}
+  # One line, because pgcopy.sh drops every line using an empty PULL_SECRET.
+  imagePullSecrets: [{name: "${PULL_SECRET}"}]
   containers:
     - name: pgcopy
       image: ${DEBUG_IMAGE}
