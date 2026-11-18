@@ -16,7 +16,7 @@ spec:
             - pgbench
             - -i
             - -I
-            - dtGvp
+            - "${PGBENCH_INIT_STEPS}"
             - -s
             - "${PGBENCH_SCALE}"
           env:

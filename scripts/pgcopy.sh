@@ -34,6 +34,7 @@ validate_config() {
   [[ $PARALLEL =~ ^[1-9][0-9]*$ ]] || die "PARALLEL must be a positive integer"
   [[ $COMPRESS == none || $COMPRESS == zstd ]] || die "COMPRESS must be none or zstd"
   [[ $VERIFY == size || $VERIFY == sha256 ]] || die "VERIFY must be size or sha256"
+  [[ $PGBENCH_INIT_STEPS =~ ^[dtgGvpf]+$ ]] || die "PGBENCH_INIT_STEPS must be pgbench -I steps from dtgGvpf"
   if [[ $SRC_CONTEXT == "$DST_CONTEXT" && $SRC_NS == "$DST_NS" && $SRC_CLUSTER == "$DST_CLUSTER" ]]; then
     die "source and target are the same cluster"
   fi
