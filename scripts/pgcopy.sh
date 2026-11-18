@@ -16,6 +16,8 @@ DST_DIRS=(/dst/1 /dst/2 /dst/3)
 WAIT_TIMEOUT=${WAIT_TIMEOUT:-1800}
 DATAGEN_TIMEOUT=${DATAGEN_TIMEOUT:-21600}
 COPY_TIMEOUT=${COPY_TIMEOUT:-21600}
+# kc_read bounds: seconds per try, tries, first backoff in seconds (doubles per retry).
+EXEC_TIMEOUT=60 EXEC_ATTEMPTS=5 EXEC_BACKOFF=5
 
 log() { printf '[pgcopy] %s\n' "$*" >&2; }
 die() { printf '[pgcopy] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -48,6 +50,49 @@ kc() {
     dst) kubectl --context "$DST_CONTEXT" -n "$DST_NS" "$@" ;;
     *) die "side must be src or dst, got '$side'" ;;
   esac
+}
+
+# with_timeout <seconds> <program> [args...]: SIGTERM past the deadline; stock macOS has no timeout(1).
+# Pass a program, not a function: a function runs in a subshell, and killing that orphans its kubectl.
+with_timeout() {
+  local secs=$1 pid watcher rc=0
+  shift
+  "$@" &
+  pid=$!
+  (
+    t=''
+    trap 'kill "$t" 2>/dev/null; exit 0' TERM
+    sleep "$secs" 2>/dev/null &
+    t=$!
+    wait "$t" && log "$1: timed out after ${secs}s" && kill -TERM "$pid"
+  ) >/dev/null &
+  watcher=$!
+  wait "$pid" || rc=$?
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+  return "$rc"
+}
+
+# kc_read <src|dst> kubectl-args...: kc for an idempotent read. A stalled API stream can hang
+# kubectl exec for 15 min, and one failed try is no answer, so each try is cut at EXEC_TIMEOUT and
+# retried with backoff. Prints only a successful try's stdout; fails once the tries run out.
+kc_read() {
+  local side=$1 ctx=$SRC_CONTEXT ns=$SRC_NS try=1 delay=$EXEC_BACKOFF out rc
+  shift
+  case $side in src) ;; dst) ctx=$DST_CONTEXT ns=$DST_NS ;; *) die "side must be src or dst, got '$side'" ;; esac
+  while :; do
+    rc=0
+    # The dot keeps the trailing newlines that $(...) strips.
+    out=$(with_timeout "$EXEC_TIMEOUT" kubectl --context "$ctx" -n "$ns" "$@" && echo .) || rc=$?
+    if ((rc == 0)); then
+      printf '%s' "${out%.}"
+      return 0
+    fi
+    ((try < EXEC_ATTEMPTS)) || return "$rc"
+    log "$side: kubectl $1 failed (exit $rc), retry $try of $((EXEC_ATTEMPTS - 1)) in ${delay}s"
+    sleep "$delay"
+    try=$((try + 1)) delay=$((delay * 2))
+  done
 }
 
 cluster_of() { if [[ $1 == src ]]; then echo "$SRC_CLUSTER"; else echo "$DST_CLUSTER"; fi; }
@@ -497,7 +542,7 @@ start_detached() {
 # or, until nohup execs bash, `nohup bash <script>`), or a synthetic fail when it is gone without one.
 # The file is read again after the process check, so a status written in between is not a crash.
 read_status() {
-  kc "$1" exec "$(pod_of "$1")" -- bash -c '
+  kc_read "$1" exec "$(pod_of "$1")" -- bash -c '
     f=$1/$2.status
     if [[ -e $f ]]; then cat "$f"; exit; fi
     procs=$(ps -eo stat=,args=) || { echo "cannot list processes" >&2; exit 1; }
@@ -509,7 +554,7 @@ read_status() {
 # listening_ports <side>: stream ports with a LISTEN socket in the debug pod, one per line.
 # An unreadable or unexpected socket table is an error, never an empty answer.
 listening_ports() {
-  kc "$1" exec "$(pod_of "$1")" -- bash -c '
+  kc_read "$1" exec "$(pod_of "$1")" -- bash -c '
     set -euo pipefail
     for f in /proc/net/tcp /proc/net/tcp6; do
       [[ $f == /proc/net/tcp || -e $f ]] || continue
@@ -591,8 +636,9 @@ listeners_ready() {
   ports_listening src && ports_listening dst
 }
 
+# Best effort, so one bounded try: a retry would only delay the next status read.
 print_progress() {
-  kc src exec pgcopy-src -- bash -c '
+  EXEC_ATTEMPTS=1 kc_read src exec pgcopy-src -- bash -c '
     for f in "$1"/*.log; do [[ -f $f ]] && tr "\r" "\n" <"$f" | sed "/^$/d" | tail -n 1; done' _ "$OUT" >&2 || true
 }
 
@@ -635,10 +681,10 @@ compare_manifests() {
   [[ $VERIFY == sha256 ]] && files+=(sha256)
   local f
   for f in "${files[@]}"; do
-    kc src exec pgcopy-src -- cat "$OUT/$f.txt" >"$dir/$f.src.txt"
+    kc_read src exec pgcopy-src -- cat "$OUT/$f.txt" >"$dir/$f.src.txt"
     [[ -s $dir/$f.src.txt ]] || die "sender $f.txt is empty"
     for ((k = 1; k <= n; k++)); do
-      kc dst exec pgcopy-dst -- cat "$OUT/${f}_$k.txt" >"$dir/${f}_$k.txt"
+      kc_read dst exec pgcopy-dst -- cat "$OUT/${f}_$k.txt" >"$dir/${f}_$k.txt"
       if ! cmp -s "$dir/$f.src.txt" "$dir/${f}_$k.txt"; then
         diff -u "$dir/$f.src.txt" "$dir/${f}_$k.txt" | head -n 40 >&2 || true
         die "$f mismatch for destination $k ($dir)"
