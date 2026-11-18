@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Self-checks of scripts/pgcopy.sh against stubs, no cluster needed: runtime PVC names land in
 # the debug pods in volume order, stateful subcommands refuse to guess a kubectl context,
-# assert_offline sees any active CNPG pod, read_status reports a vanished script as fail,
-# assert_tunnel_alive needs both port-forwards, an empty PULL_SECRET renders no imagePullSecrets,
-# check_longhorn_space counts replica slots by Longhorn's scheduling rule, check_node_memory
-# counts requestable memory the way the scheduler does, preflight skips both once a cluster exists,
-# and the datagen Job runs pgbench -I with PGBENCH_INIT_STEPS, refused unless made of dtgGvpf.
+# assert_offline sees any active CNPG pod, read_status reports a vanished script as fail and
+# retries a failing or hung kubectl boundedly, assert_tunnel_alive needs both port-forwards, an
+# empty PULL_SECRET renders no imagePullSecrets, check_longhorn_space and check_node_memory count
+# slots by Longhorn's and the scheduler's rules, preflight skips both once a cluster exists, and
+# the datagen Job runs pgbench -I with PGBENCH_INIT_STEPS, refused unless made of dtgGvpf.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -30,6 +30,8 @@ EOF
 chmod +x "$TMP/bin/kubectl" "$TMP/bin/ps"
 # shellcheck source-path=SCRIPTDIR/.. source=scripts/pgcopy.sh
 source "$REPO/scripts/pgcopy.sh"
+# Short enough that failing stubs retry fast, long enough for a local stub call.
+EXEC_TIMEOUT=2 EXEC_ATTEMPTS=3 EXEC_BACKOFF=0
 OUT="$TMP/out"
 mkdir "$OUT"
 
@@ -144,6 +146,51 @@ status_is 'fail recv.sh is not running and wrote no status' \
 status_is 'ok 7 1' "echo 'ok 7 1' >'$OUT/recv.status'"
 rm "$OUT/recv.status"
 if PS_STUB='exit 1' read_status dst recv >/dev/null 2>&1; then fail "read_status passed although ps failed"; fi
+
+# A flaky API server: the first FLAKY_BAD calls fail, or hang with FLAKY_HANG=1, later ones run the
+# pod script. A program, not a function, so a timeout signal reaches it as it reaches kubectl.
+mkdir "$TMP/flaky"
+cat >"$TMP/flaky/kubectl" <<'EOF'
+#!/usr/bin/env bash
+n=$(($(<"$FLAKY_COUNT") + 1))
+echo "$n" >"$FLAKY_COUNT"
+if ((n <= FLAKY_BAD)); then
+  [[ $FLAKY_HANG != 1 ]] || exec sleep 20
+  echo "stub: net/http: TLS handshake timeout" >&2
+  exit 1
+fi
+shift 7 # --context <ctx> -n <ns> exec <pod> --
+exec "$@"
+EOF
+chmod +x "$TMP/flaky/kubectl"
+export FLAKY_COUNT="$TMP/flaky.count"
+
+# flaky_refresh <failing calls> <hang 0|1>: refresh_status against the flaky stub, prints both statuses.
+flaky_refresh() {
+  echo 0 >"$FLAKY_COUNT"
+  (
+    unset -f kubectl
+    export PATH="$TMP/flaky:$PATH" FLAKY_BAD=$1 FLAKY_HANG=$2
+    refresh_status
+    echo "$SEND_STATUS|$RECV_STATUS"
+  )
+}
+
+echo 'ok 9 3' >"$OUT/send.status"
+echo 'ok 9 3' >"$OUT/recv.status"
+out=$(flaky_refresh 2 0 2>/dev/null) || fail "refresh_status gave up on 2 transient kubectl failures"
+[[ $out == 'ok 9 3|ok 9 3' && $(<"$FLAKY_COUNT") == 4 ]] ||
+  fail "after 2 transient failures: statuses '$out', $(<"$FLAKY_COUNT") kubectl calls, expected 4"
+started=$SECONDS
+out=$(flaky_refresh 1 1 2>/dev/null) || fail "refresh_status gave up after one hung kubectl exec"
+[[ $out == 'ok 9 3|ok 9 3' && $((SECONDS - started)) -lt 15 ]] ||
+  fail "after one hung exec: statuses '$out' after $((SECONDS - started))s, expected ok within 15s"
+# Retries are bounded: a read that never succeeds still ends the copy, after EXEC_ATTEMPTS calls.
+if err=$(EXEC_BACKOFF=1 flaky_refresh 99 0 2>&1 >/dev/null); then fail "refresh_status passed although kubectl always failed"; fi
+[[ $err == *"cannot read send.status"* && $(<"$FLAKY_COUNT") == "$EXEC_ATTEMPTS" ]] ||
+  fail "kubectl always failing: $(<"$FLAKY_COUNT") calls, expected $EXEC_ATTEMPTS: $err"
+[[ $err == *"in 1s"* && $err == *"in 2s"* ]] || fail "backoff did not double from EXEC_BACKOFF=1: $err"
+rm "$OUT/send.status" "$OUT/recv.status"
 
 # assert_tunnel_alive parses the real `tunnel.sh status`, whose ps -p <pid> runs the stub with the pid in $2.
 SEND_STATUS='' RECV_STATUS='' # fail_copy prints both
