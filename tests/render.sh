@@ -4,7 +4,8 @@
 # assert_offline sees any active CNPG pod, read_status reports a vanished script as fail,
 # assert_tunnel_alive needs both port-forwards, an empty PULL_SECRET renders no imagePullSecrets,
 # check_longhorn_space counts replica slots by Longhorn's scheduling rule, check_node_memory
-# counts requestable memory the way the scheduler does, and preflight skips both once a cluster exists.
+# counts requestable memory the way the scheduler does, preflight skips both once a cluster exists,
+# and the datagen Job runs pgbench -I with PGBENCH_INIT_STEPS, refused unless made of dtgGvpf.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -95,6 +96,13 @@ out=$(render_checked debug-dst.yaml DST_PVC_1=pg-dst-1 DST_PVC_2=pg-dst-2 DST_PV
 expect_die "unrendered placeholders: \${SRC_PRIMARY_PVC}" render_checked debug-src.yaml
 expect_die "unrendered placeholders: \${DST_PVC_3}" render_checked debug-dst.yaml DST_PVC_1=a DST_PVC_2=b
 expect_die "bad runtime value 'SRC_PRIMARY_PVC='" render_checked debug-src.yaml SRC_PRIMARY_PVC=
+
+for steps in "$PGBENCH_INIT_STEPS" dtGvp; do
+  out=$(PGBENCH_INIT_STEPS=$steps render_checked datagen-job.yaml)
+  [[ $(grep -A1 -- '- -I$' <<<"$out") == *"\"$steps\""* ]] || fail "datagen-job.yaml lacks -I $steps: $out"
+done
+PGBENCH_INIT_STEPS='dtg;vp' expect_die "PGBENCH_INIT_STEPS must be pgbench -I steps" validate_config
+PGBENCH_INIT_STEPS='' expect_die "PGBENCH_INIT_STEPS must be pgbench -I steps" validate_config
 
 for f in namespaces.yaml cluster-src.yaml cluster-dst.yaml datagen-job.yaml; do
   (render_checked "$f" >/dev/null) || fail "$f did not render cleanly"
